@@ -344,6 +344,21 @@ address = keccak256(0xff ++ 프록시주소 ++ salt ++ keccak256(initcode))[12:]
 6. `NEXT_PUBLIC_FEE_HOOK_ADDRESS_<chainId>`에 주소를 넣는다. 전 체인이 같은 값이다.
 7. 예외 대상(ERC-4626 금고 등)을 `setExempt(address,bool)`로 등록한다.
 
+#### GIWA Sepolia(91342)도 위 절차를 그대로 쓴다
+
+2026-09-10 확인 결과 이 체인은 스크립트에 손댈 곳이 없다.
+
+- 체인 표에 `giwaSepolia` viem 정의와 공개 RPC `https://sepolia-rpc.giwa.io`가 이미 있어
+  `serverRpcUrls(91342)`가 주소를 만들어 준다(운영자 override는 `SERVER_RPC_URL_91342`).
+- Arachnid 결정론 배포 프록시 `0x4e59b448...`가 그 체인에 이미 배포돼 있다(69바이트).
+- `verify-fee-hook.mjs`의 기본 체인 목록은 체인 표에서 파생하므로 91342가 이미 들어 있다.
+
+그러므로 `FEE_HOOK_DEPLOYER_KEY=<key> FEE_HOOK_OWNER=<addr> node scripts/deploy-fee-hook.mjs
+91342` 한 줄이면 다른 체인과 **같은 주소**에 올라간다. 다만 이 체인에는 패스키 검증자가
+없으므로 훅만 올려서는 계정이 만들어지지 않는다. 같은 체인에서 `deploy-passkey-validator.mjs`도
+함께 돌리고 번들러 주소를 채워야 한다(순서와 전체 그림은
+`docs/reference/ENGINEERING.md` 6장 「GIWA 계정 스택 자체 배포(GIWA-ACCT-01)」).
+
 **순서가 중요하다.** Kernel의 `_installHook`은 `IHook(module).onInstall(...)`을 고수준 호출로
 부르므로 코드가 없는 주소에 부르면 되돌아간다. 즉 어떤 체인이든 **훅이 배포되기 전에는 그
 체인의 첫 UserOperation이 실패한다.** 계정 주소 자체는 훅 배포 여부와 무관하게 이미 정해지므로
