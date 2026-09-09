@@ -4,11 +4,66 @@ pragma solidity 0.8.28;
 /**
  * @title DeSpellFeeHook
  * @notice DeSpell 콘솔이 실행하는 배치에만 붙는 ERC-7579 훅 모듈(type 4)이다.
- *         이 훅은 수수료를 직접 떼지 않는다. 배치가 끝난 뒤 잔액을 다시 읽어
- *         "수수료 전송이 배치 안에 들어 있었는가"만 확인하고, 모자라면 실행 전체를
- *         되돌린다. 사용자 몰래 돈이 움직이는 경로가 이 컨트랙트에는 없다.
+ *         이 훅은 수수료를 직접 떼지 않는다. 배치 calldata 안에 "수수료 전송"이 들어 있는지
+ *         읽고, 배치가 끝난 뒤 계정 잔액을 다시 읽어 그 수수료가 실제 유출에 비해 충분한지만
+ *         확인한다. 모자라면 실행 전체를 되돌린다. 사용자 몰래 돈이 움직이는 경로가 이
+ *         컨트랙트에는 없다.
  *
- * Kernel v3.3(accountId "kernel.advanced.v0.3.3")에서 확인한 사실:
+ * ## v2에서 바뀐 것과 그 이유 (2026-09-09 파운더 확정)
+ *
+ * Kernel v3.3의 카운터팩추얼 계정 주소는 (팩토리, 구현, initData, salt)의 순수 함수다.
+ * initData 안에 훅 주소와 hookData가 들어가므로, 훅 주소가 체인마다 다르거나 hookData가
+ * 정책값을 담고 있으면 **같은 패스키인데도 체인마다 주소가 갈리고 요율을 바꾸는 순간
+ * 기존 사용자의 주소까지 바뀐다.** 저장소 없이 패스키에서 매번 주소를 다시 계산하는
+ * 구조라 그 변화는 되돌릴 수 없다. v2는 그 입력을 전부 영구 상수로 만든다.
+ *
+ *  1. **단위가 ppb다.** 요율을 bps(1/10,000)에서 ppb(1/1,000,000,000)로 바꿨다.
+ *     파운더가 정한 요율이 스왑·브릿지 0.25%, 전송·배치 전송 0.00001%,
+ *     이더리움 메인넷 명목 0.0000001%인데 bps로는 뒤 두 개를 적을 수 없다.
+ *     1 ppb = 0.0000001%. 0.25% = 2,500,000 ppb, 0.00001% = 100 ppb, 0.0000001% = 1 ppb.
+ *  2. **정책이 계정별 저장소에서 전역 저장소로 옮겨 갔다.** `feeRecipient`와 `feeRatePpb`는
+ *     이제 훅 하나에 한 벌뿐이고 owner만 `setFeePolicy`로 바꾼다. 계정별로 남는 상태는
+ *     설치 여부 불리언 하나(`installed`)다. 그래서 hookData가 정확히 `0xff` 1바이트로
+ *     굳고, 요율을 바꿔도 수취인을 바꿔도 계정 주소가 움직이지 않는다.
+ *  3. **생성자가 인자를 받는다.** 배포를 CREATE2 결정론 프록시로 하면 생성자의
+ *     `msg.sender`가 프록시라서 owner를 `msg.sender`로 둘 수 없다. 세 인자를 모든 체인에
+ *     같은 값으로 넘기면 creation code가 같아지고 주소도 같아진다.
+ *  4. **체인 1에서는 검사하지 않는다.** 이더리움 메인넷은 훅 가스가 수수료보다 크다는
+ *     것이 파운더 판단이다. 그렇다고 L1만 훅 없이 계정을 만들면 주소가 갈리므로,
+ *     같은 바이트코드·같은 주소를 유지한 채 `preCheck`가 체인 1에서 스스로 빈 hookData를
+ *     돌려주고 빠진다. 명목 요율은 존재하되 징수는 하지 않는다.
+ *  5. **낸 수수료를 수취인 잔액이 아니라 배치 calldata에서 읽는다.** v1은 수취인 잔액의
+ *     증가분을 셌다. 그러면 전송 과세 토큰(fee-on-transfer)에서 수취인이 보낸 양보다 적게
+ *     받으므로 정직한 배치가 되돌아간다. 토큰의 세금과 차단 목록은 우리가 감당할 비용이지
+ *     사용자의 자금을 묶을 이유가 아니다. 그래서 훅은 배치 안의
+ *     `transfer(feeRecipient, amount)` 호출과 수취인에게 직접 보내는 네이티브 value만
+ *     합산해 "낸 값"으로 삼는다. 수취인 잔액은 이제 읽지 않는다(탐침도 그만큼 줄었다).
+ *
+ *  6. **평범한 전송에는 수수료가 없다.** 파운더 확정 사항이다. 배치 안의 모든 호출이
+ *     "평범한 전송"이면 훅은 아무것도 검사하지 않고 빈 hookData를 돌려준다. 평범한 전송은
+ *     둘뿐이다. calldata가 비어 있는 네이티브 전송, 그리고 정확히
+ *     `transfer(address,uint256)` 모양인 ERC-20 전송. 그 밖의 calldata가 붙은 호출은 전부
+ *     "상호작용"이고, 상호작용이 하나라도 있으면 배치 전체의 유출이 수수료 기준이 된다.
+ *     그래서 전송 100건짜리 멀티센드는 수수료도 훅 가스도 0이고, 스왑(approve + 라우터
+ *     호출)·브릿지·예치는 검사를 받는다. 승인(`approve`)은 값을 옮기지 않지만 규칙을
+ *     단순하게 두려고 상호작용으로 분류한다. 유출이 0이면 요구액도 0이라 결과는 같다.
+ *
+ * ## calldata로 수수료를 세기 때문에 생기는 규칙
+ *
+ *  - **수수료 다리는 수취인에게 가는 직접 `transfer`여야 한다.** `transferFrom`도, 중개
+ *    컨트랙트를 거치는 경로도, 승인 후 당겨 가는 방식도 세지 않는다. 계산이 한 줄로
+ *    끝나야 하고, 중개가 끼면 "정말 도착했는가"를 다시 잴 수 없기 때문이다.
+ *  - **execType이 기본(0x00)이 아닌 배치는 거부한다.** Kernel의 `try` 모드(0x01)는 실패한
+ *    호출을 삼킨다. 그러면 수수료 전송이 실패해도 배치가 성공하고, calldata에는 수수료
+ *    다리가 남아 있으니 훅이 속는다. 기본 모드에서는 한 호출이라도 실패하면 배치 전체가
+ *    되돌아가므로, calldata에 있는 수수료 다리는 반드시 실행된 것이다.
+ *    (ZeroDev SDK의 기본값이 `EXEC_TYPE.DEFAULT`라 우리 클라이언트는 영향이 없다.)
+ *  - 남는 구멍 하나를 밝혀 둔다. `transfer`가 되돌리지 않고 `false`만 돌려주는 토큰이
+ *    수취인을 차단하면 수수료가 실제로는 옮겨지지 않는데 배치는 통과한다. 그 경우
+ *    **손해는 우리 수수료뿐이고 사용자 자금은 안전하다.** 되돌리는 쪽으로 만들면 차단당한
+ *    순간 그 토큰을 가진 모든 사용자의 실행이 막히므로 이쪽을 택했다.
+ *
+ * ## Kernel v3.3(accountId "kernel.advanced.v0.3.3")에서 확인한 사실
  *
  *  1. 훅은 단독으로 설치되지 않는다. Kernel.installModule(4, hook, initData)는
  *     hook.onInstall(initData)만 강제 호출하고 어디에도 등록하지 않는다. 그래서
@@ -23,21 +78,27 @@ pragma solidity 0.8.28;
  *     - 비루트 검증자: installModule(1, validator, initData),
  *       initData = abi.encodePacked(hook20바이트, abi.encode(validatorData, hookData, selectorData)).
  *     두 경로 모두 hookData의 첫 1바이트는 플래그이고 Kernel은 hook.onInstall(hookData[1:])을
- *     호출한다. 그래서 이 컨트랙트의 onInstall이 받는 data는 abi.encode(feeRecipient, feeBps)다.
+ *     호출한다. hookData가 정확히 1바이트(`0xff`)이므로 이 컨트랙트의 onInstall이 받는
+ *     data는 길이 0이다.
  *  4. preCheck(msgSender, msgValue, msgData)의 msg.sender는 훅을 호출하는 Kernel 계정 자신이다.
  *     첫 인자 msgSender는 Kernel을 호출한 쪽(4337 경로에서는 EntryPoint)이라 신뢰 근거가 되지
- *     않으므로 이 컨트랙트는 쓰지 않는다. 설정은 언제나 configOf[msg.sender]에서 읽는다.
+ *     않으므로 이 컨트랙트는 쓰지 않는다. 설치 여부는 언제나 installed[msg.sender]에서 읽는다.
  *  5. msgData의 모양은 경로마다 다르다.
  *     - executeUserOp 경로: Kernel이 userOp.callData[4:]를 넘긴다. 즉 execute(bytes32,bytes)
  *       calldata가 자기 셀렉터(0xe9ae5c53)부터 통째로 들어온다.
  *     - executeFromExecutor 경로: Kernel이 msg.data를 그대로 넘긴다. 셀렉터는 0xd691c964.
  *     두 함수의 인자 배치가 (bytes32 mode, bytes executionCalldata)로 같아서 파서 하나로 읽는다.
- *  6. preCheck/postCheck는 둘 다 payable이지만 Kernel은 값을 실어 보내지 않는다.
+ *  6. execute도 executeFromExecutor도 아닌 셀렉터는 빈 hookData로 통과한다. 그래서
+ *     `uninstallModule`·`changeRootValidator` 같은 관리 호출은 수수료 다리 없이도 지나간다.
+ *     훅을 떼어 내고 자금을 빼는 탈출구가 언제나 열려 있다는 뜻이다.
+ *  7. preCheck/postCheck는 둘 다 payable이지만 Kernel은 값을 실어 보내지 않는다.
  *
- * 관리 키 위험: exempt 목록과 owner는 배포자가 쥔다. 1차 시험망(Base Sepolia 84532) 한정
- * 운영 장치이고, 소유자가 바뀌어도 사용자 자금에는 손이 닿지 않는다. 소유자가 할 수 있는
- * 최악은 exempt 목록을 비워 수수료 요구를 늘리는 것뿐이며, 그 경우에도 실행은 되돌려질 뿐
- * 돈이 소유자에게 흘러가지 않는다.
+ * ## 관리 키 위험
+ *
+ * owner가 요율·수취인·예외 목록을 쥔다. 클라이언트는 수취인을 빌드타임 환경 변수에서
+ * 읽고 체인에서 읽지 않으므로, **owner 키가 털려도 자금 탈취는 불가능하고 실행 거부(DoS)만
+ * 가능하다.** 훅은 어떤 경우에도 자금을 옮기지 않는다. 이 성질을 지키려면 클라이언트가
+ * 수취인을 체인에서 읽는 설계로 바꾸지 말아야 한다.
  */
 contract DeSpellFeeHook {
     // ── 상수 ────────────────────────────────────────────────────────────────
@@ -45,11 +106,15 @@ contract DeSpellFeeHook {
     /// @notice ERC-7579 훅 모듈 타입 번호.
     uint256 internal constant MODULE_TYPE_HOOK = 4;
 
-    /// @notice 요율 상한 100bps(1%). G2(수수료 중립성)가 정한 균일 요율의 천장이다.
-    uint16 internal constant MAX_FEE_BPS = 100;
+    /// @notice 요율 상한 10,000,000 ppb(1%). G2(수수료 중립성)가 정한 요율의 천장이다.
+    uint32 internal constant MAX_FEE_RATE_PPB = 10_000_000;
 
-    /// @notice bps 분모.
-    uint256 internal constant BPS_DENOMINATOR = 10_000;
+    /// @notice ppb 분모. 1 ppb = 10억분의 1 = 0.0000001%.
+    uint256 internal constant PPB_DENOMINATOR = 1_000_000_000;
+
+    /// @notice 검사를 건너뛰는 체인. 이더리움 메인넷은 훅 가스가 수수료보다 크다.
+    ///         주소를 갈라놓지 않으려고 훅은 그대로 결속하되 preCheck가 스스로 빠진다.
+    uint256 internal constant ETHEREUM_MAINNET_CHAIN_ID = 1;
 
     /// @notice 한 배치에서 잔액을 읽을 서로 다른 대상 주소의 최대 개수.
     ///         넘으면 되돌린다. 조용히 잘라내면 21번째 대상으로 수수료를 피할 수 있다.
@@ -68,18 +133,21 @@ contract DeSpellFeeHook {
     /// @dev ERC-20 balanceOf(address).
     bytes4 internal constant SELECTOR_BALANCE_OF = 0x70a08231;
 
+    /// @dev ERC-20 transfer(address,uint256). 수수료 다리로 인정하는 유일한 호출이다.
+    bytes4 internal constant SELECTOR_TRANSFER = 0xa9059cbb;
+
+    /// @dev transfer(address,uint256) calldata의 정확한 길이. 4 + 32 + 32.
+    uint256 internal constant TRANSFER_CALLDATA_LENGTH = 68;
+
     /// @dev ExecMode 첫 바이트(callType). Kernel types/Constants.sol과 같은 값이다.
     bytes1 internal constant CALLTYPE_SINGLE = 0x00;
     bytes1 internal constant CALLTYPE_BATCH = 0x01;
     bytes1 internal constant CALLTYPE_DELEGATECALL = 0xff;
 
-    // ── 자료형 ──────────────────────────────────────────────────────────────
+    /// @dev ExecMode 둘째 바이트(execType). 0x00 기본, 0x01 try. try는 거부한다.
+    bytes1 internal constant EXECTYPE_DEFAULT = 0x00;
 
-    /// @notice 계정별 수수료 설정. feeRecipient가 0이면 설치되지 않은 계정이다.
-    struct Config {
-        address feeRecipient;
-        uint16 feeBps;
-    }
+    // ── 자료형 ──────────────────────────────────────────────────────────────
 
     /// @notice Kernel 배치 원소. Kernel types/Structs.sol의 Execution과 같은 배치다.
     struct Execution {
@@ -88,24 +156,46 @@ contract DeSpellFeeHook {
         bytes callData;
     }
 
-    /// @notice preCheck가 찍은 토큰 하나의 잔액 스냅숏. token이 0이면 네이티브다.
+    /// @notice calldata에서 읽어 낸 대상 목록과 수수료 다리 합계.
+    struct Legs {
+        /// @dev 중복을 제거한 호출 대상. 최대 MAX_TARGETS개.
+        address[] targets;
+        /// @dev targets와 같은 길이. 그 토큰으로 수취인에게 간 transfer 금액의 합.
+        uint256[] amounts;
+        /// @dev 수취인에게 직접 실어 보낸 네이티브 value의 합.
+        uint256 native;
+        /// @dev 평범한 전송이 아닌 호출이 하나라도 있었는가. 없으면 검사 자체를 하지 않는다.
+        bool interaction;
+    }
+
+    /// @notice preCheck가 찍은 토큰 하나의 상태. token이 0이면 네이티브다.
     struct Snapshot {
         address token;
         uint256 accountBalance;
-        uint256 recipientBalance;
         uint256 exemptBalance;
+        uint256 feeLeg;
     }
 
     // ── 저장소 ──────────────────────────────────────────────────────────────
 
-    /// @notice 계정별 수수료 설정.
-    mapping(address account => Config config) public configOf;
+    /// @notice 수수료를 받는 주소. 훅 전체에 한 벌이다.
+    ///         클라이언트가 만드는 수수료 전송의 목적지와 반드시 같아야 한다.
+    ///         다르면 훅이 세는 수수료 다리가 0이라 그 체인의 실행이 전부 되돌아간다.
+    ///         그래서 수취인 변경에는 안전한 순서가 없고 사실상 영구다.
+    address public feeRecipient;
+
+    /// @notice 요율. 1 ppb = 0.0000001%. 0이면 이 훅은 아무것도 검사하지 않는다.
+    uint32 public feeRatePpb;
+
+    /// @notice 계정별로 남는 유일한 상태. 이 훅이 그 계정에 설치됐는가.
+    ///         정책값을 담지 않으므로 hookData가 상수 1바이트로 굳고 계정 주소가 고정된다.
+    mapping(address account => bool active) public installed;
 
     /// @notice 예외 대상. 여기로 흘러간 금액은 수수료 기준(base)에서 빼 준다.
     ///         DeFi 예치(ERC-4626 금고 등)가 0 수수료인 이유가 이 목록이다.
     mapping(address target => bool allowed) public exempt;
 
-    /// @notice exempt 목록 관리 키. 배포자가 첫 소유자다.
+    /// @notice 정책과 예외 목록의 관리 키. 생성자 인자로 정한다.
     address public owner;
 
     // ── 이벤트 ──────────────────────────────────────────────────────────────
@@ -113,8 +203,9 @@ contract DeSpellFeeHook {
     event FeeChecked(
         address indexed account, address indexed token, uint256 base, uint256 required, uint256 paid
     );
-    event FeeConfigured(address indexed account, address feeRecipient, uint16 feeBps);
-    event FeeConfigCleared(address indexed account);
+    event FeePolicyChanged(address feeRecipient, uint32 feeRatePpb);
+    event FeeHookInstalled(address indexed account);
+    event FeeHookUninstalled(address indexed account);
     event ExemptSet(address indexed target, bool allowed);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
 
@@ -122,19 +213,36 @@ contract DeSpellFeeHook {
 
     error NotOwner();
     error ZeroAddress();
-    error FeeBpsTooHigh(uint16 feeBps);
+    error FeeRateTooHigh(uint32 feeRatePpb);
     error InvalidInstallData();
+    error AlreadyInstalled();
     error DelegateCallRejected();
+    error ExecTypeRejected(bytes1 execType);
     error MalformedExecution();
     error TooManyTargets(uint256 count);
     error HookDataMismatch();
     error FeeMissing(address token, uint256 required, uint256 paid);
 
-    // ── 소유자 ──────────────────────────────────────────────────────────────
+    // ── 생성 ────────────────────────────────────────────────────────────────
 
-    constructor() {
-        owner = msg.sender;
-        emit OwnershipTransferred(address(0), msg.sender);
+    /**
+     * @notice 세 인자는 모든 체인에 같은 값을 넘겨야 한다. 생성자 인자는 creation code의
+     *         일부라 하나라도 다르면 CREATE2 주소가 갈라지고, 훅 주소가 갈라지면 사용자의
+     *         계정 주소도 갈라진다.
+     * @param initialOwner 정책·예외 목록 관리 키. CREATE2 프록시로 배포하면 msg.sender가
+     *        프록시라서 인자로 받아야 한다.
+     * @param initialFeeRecipient 수수료 수취 주소.
+     * @param initialFeeRatePpb 초기 요율(ppb).
+     */
+    constructor(address initialOwner, address initialFeeRecipient, uint32 initialFeeRatePpb) {
+        if (initialOwner == address(0)) revert ZeroAddress();
+        if (initialFeeRecipient == address(0)) revert ZeroAddress();
+        if (initialFeeRatePpb > MAX_FEE_RATE_PPB) revert FeeRateTooHigh(initialFeeRatePpb);
+        owner = initialOwner;
+        feeRecipient = initialFeeRecipient;
+        feeRatePpb = initialFeeRatePpb;
+        emit OwnershipTransferred(address(0), initialOwner);
+        emit FeePolicyChanged(initialFeeRecipient, initialFeeRatePpb);
     }
 
     modifier onlyOwner() {
@@ -148,6 +256,23 @@ contract DeSpellFeeHook {
         owner = newOwner;
     }
 
+    /**
+     * @notice 요율과 수취인을 바꾼다. 계정 주소에는 영향이 없다.
+     * @dev 클라이언트가 만드는 수수료 전송과 훅이 요구하는 금액이 어긋나면 그 구간의 실행이
+     *      전부 되돌아가므로 순서가 중요하다.
+     *      올릴 때: 클라이언트 먼저 배포, 그다음 이 함수. (사용자가 더 많이 내고 훅은 덜 요구)
+     *      내릴 때: 이 함수 먼저, 그다음 클라이언트 배포. (훅이 덜 요구하고 사용자는 더 냄)
+     *      수취인 변경에는 그런 순서가 없다. 사실상 영구이며, 바꿔야 하는 상황과 절차는
+     *      contracts/README-fee-hook.md 「수취인 차단 대응」에 적어 두었다.
+     */
+    function setFeePolicy(address recipient, uint32 ratePpb) external onlyOwner {
+        if (recipient == address(0)) revert ZeroAddress();
+        if (ratePpb > MAX_FEE_RATE_PPB) revert FeeRateTooHigh(ratePpb);
+        feeRecipient = recipient;
+        feeRatePpb = ratePpb;
+        emit FeePolicyChanged(recipient, ratePpb);
+    }
+
     /// @notice 예외 대상을 넣고 뺀다. 예외 대상으로 흘러간 금액은 수수료 기준에서 빠진다.
     function setExempt(address target, bool allowed) external onlyOwner {
         if (target == address(0)) revert ZeroAddress();
@@ -157,21 +282,25 @@ contract DeSpellFeeHook {
 
     // ── ERC-7579 모듈 규약 ──────────────────────────────────────────────────
 
-    /// @param data abi.encode(address feeRecipient, uint16 feeBps).
-    ///        같은 계정이 다시 부르면 설정을 덮어쓴다. 계정 자신만 자기 설정을 바꿀 수 있고
-    ///        되돌리기보다 갱신이 실행 경로를 단순하게 만든다.
+    /**
+     * @notice 계정 자신이 부른다. 설정값은 받지 않는다.
+     * @param data 반드시 길이 0이어야 한다. Kernel이 hook.onInstall(hookData[1:])을 부르고
+     *        클라이언트가 보내는 hookData는 정확히 `0xff` 1바이트이므로 여기에는 빈 바이트가
+     *        온다. 길이가 0이 아니면 옛 인코더가 남아 있다는 뜻이라 거부한다.
+     * @dev 두 번 설치하면 되돌린다. Kernel은 플래그가 0xff면 이미 초기화된 훅에도 다시
+     *      onInstall을 부르므로, 이 되돌림은 "이미 계정이 있는데 다시 결속하려 한다"는
+     *      신호다. 조용히 통과시키는 대신 실패로 드러낸다.
+     */
     function onInstall(bytes calldata data) external payable {
-        if (data.length != 64) revert InvalidInstallData();
-        (address feeRecipient, uint16 feeBps) = abi.decode(data, (address, uint16));
-        if (feeRecipient == address(0)) revert ZeroAddress();
-        if (feeBps > MAX_FEE_BPS) revert FeeBpsTooHigh(feeBps);
-        configOf[msg.sender] = Config({feeRecipient: feeRecipient, feeBps: feeBps});
-        emit FeeConfigured(msg.sender, feeRecipient, feeBps);
+        if (data.length != 0) revert InvalidInstallData();
+        if (installed[msg.sender]) revert AlreadyInstalled();
+        installed[msg.sender] = true;
+        emit FeeHookInstalled(msg.sender);
     }
 
     function onUninstall(bytes calldata) external payable {
-        delete configOf[msg.sender];
-        emit FeeConfigCleared(msg.sender);
+        delete installed[msg.sender];
+        emit FeeHookUninstalled(msg.sender);
     }
 
     function isModuleType(uint256 typeId) external pure returns (bool) {
@@ -179,13 +308,13 @@ contract DeSpellFeeHook {
     }
 
     function isInitialized(address account) external view returns (bool) {
-        return configOf[account].feeRecipient != address(0);
+        return installed[account];
     }
 
     // ── 훅 본체 ─────────────────────────────────────────────────────────────
 
     /**
-     * @notice 배치 실행 직전에 관련 잔액을 찍는다.
+     * @notice 배치 실행 직전에 계정·예외 대상의 잔액을 찍고 calldata의 수수료 다리를 센다.
      * @dev 첫 인자(Kernel을 호출한 주소)는 쓰지 않는다. 위 주석 4번을 보라.
      * @return hookData 빈 바이트면 postCheck가 아무것도 검사하지 않는다.
      */
@@ -194,63 +323,75 @@ contract DeSpellFeeHook {
         payable
         returns (bytes memory hookData)
     {
-        Config memory config = configOf[msg.sender];
-        // 설정이 없는 계정은 검사 대상이 아니다. 훅이 다른 계정에 붙어 있어도 통과시킨다.
-        if (config.feeRecipient == address(0)) return "";
+        // 설치되지 않은 계정은 검사 대상이 아니다. 훅이 다른 계정에 붙어 있어도 통과시킨다.
+        if (!installed[msg.sender]) return "";
+
+        uint32 ratePpb = feeRatePpb;
+        // 요율이 0이면 잴 이유가 없다. 정책을 끄는 스위치이기도 하다.
+        if (ratePpb == 0) return "";
+
+        // 이더리움 메인넷은 훅 가스가 수수료보다 크다. 같은 바이트코드·같은 주소를 유지한 채
+        // 이 한 줄로 L1 검사 비용을 수백 가스로 떨어뜨린다.
+        if (block.chainid == ETHEREUM_MAINNET_CHAIN_ID) return "";
+
         if (msgData.length < 68) return "";
 
+        // execute도 executeFromExecutor도 아니면 값이 움직이지 않는 관리 호출이다.
+        // 훅을 떼어 내는 탈출구가 여기로 지나간다.
         bytes4 selector = bytes4(msgData[0:4]);
         if (selector != SELECTOR_EXECUTE && selector != SELECTOR_EXECUTE_FROM_EXECUTOR) return "";
 
         (bytes32 mode, bytes calldata executionCalldata) = _parseExecuteArguments(msgData);
-        bytes1 callType = bytes1(mode);
 
         // delegatecall은 계정 저장소를 통째로 넘기는 경로라 잔액 비교가 의미를 잃는다. 거부한다.
-        if (callType == CALLTYPE_DELEGATECALL) revert DelegateCallRejected();
+        if (mode[0] == CALLTYPE_DELEGATECALL) revert DelegateCallRejected();
+        // try 모드는 실패한 호출을 삼켜서 calldata와 실제 실행을 어긋나게 만든다. 거부한다.
+        if (mode[1] != EXECTYPE_DEFAULT) revert ExecTypeRejected(mode[1]);
 
-        address[] memory targets;
-        if (callType == CALLTYPE_SINGLE) {
-            targets = _singleTarget(executionCalldata);
-        } else if (callType == CALLTYPE_BATCH) {
-            targets = _batchTargets(executionCalldata);
+        Legs memory legs;
+        if (mode[0] == CALLTYPE_SINGLE) {
+            legs = _collectSingle(executionCalldata, feeRecipient);
+        } else if (mode[0] == CALLTYPE_BATCH) {
+            legs = _collectBatch(executionCalldata, feeRecipient);
         } else {
             // static(0xfe) 등 값이 움직이지 않는 모드는 잴 것이 없다.
             return "";
         }
 
-        address[] memory exemptTargets = _exemptSubset(targets);
-        Snapshot[] memory snapshots =
-            _snapshot(targets, msg.sender, config.feeRecipient, exemptTargets);
+        // 평범한 전송만 들어 있는 배치는 수수료가 없다. 잔액 탐침도 하지 않고 여기서 끝난다.
+        if (!legs.interaction) return "";
 
-        return abi.encode(msg.sender, config.feeRecipient, config.feeBps, exemptTargets, snapshots);
+        address[] memory exemptTargets = _exemptSubset(legs.targets);
+        return abi.encode(msg.sender, ratePpb, exemptTargets, _snapshot(legs, msg.sender, exemptTargets));
     }
 
     /**
-     * @notice 배치 실행 직후 같은 잔액을 다시 읽어 수수료가 들어왔는지 확인한다.
+     * @notice 배치 실행 직후 계정 잔액을 다시 읽어 수수료가 충분했는지 확인한다.
      * @dev 토큰별 산식은 다음과 같다. 음수는 전부 0으로 자른다.
-     *      netOut   = accountPre - accountPost
-     *      feePaid  = recipientPost - recipientPre
-     *      exemptIn = exemptPost - exemptPre
+     *      netOut   = accountPre - accountPost          (계정이 실제로 내보낸 양)
+     *      feePaid  = preCheck가 calldata에서 센 수수료 다리 합
+     *      exemptIn = exemptPost - exemptPre            (예외 대상이 받은 양)
      *      base     = netOut - feePaid - exemptIn
-     *      required = ceil(base * feeBps / 10000)
+     *      required = ceil(base * feeRatePpb / 1e9)
      *      feePaid < required 이면 되돌린다.
+     *      수취인 잔액은 읽지 않는다. 전송 과세 토큰에서 도착액이 보낸 양보다 적어도
+     *      정직한 배치가 되돌아가지 않게 하려는 결정이다(위 주석 5번).
      */
     function postCheck(bytes calldata hookData) external payable {
         if (hookData.length == 0) return;
 
         (
             address account,
-            address feeRecipient,
-            uint16 feeBps,
+            uint32 ratePpb,
             address[] memory exemptTargets,
             Snapshot[] memory snapshots
-        ) = abi.decode(hookData, (address, address, uint16, address[], Snapshot[]));
+        ) = abi.decode(hookData, (address, uint32, address[], Snapshot[]));
 
         if (account != msg.sender) revert HookDataMismatch();
 
         uint256 length = snapshots.length;
         for (uint256 i = 0; i < length; ++i) {
-            _settle(snapshots[i], account, feeRecipient, feeBps, exemptTargets);
+            _settle(snapshots[i], account, ratePpb, exemptTargets);
         }
     }
 
@@ -259,31 +400,29 @@ contract DeSpellFeeHook {
     function _settle(
         Snapshot memory pre,
         address account,
-        address feeRecipient,
-        uint16 feeBps,
+        uint32 ratePpb,
         address[] memory exemptTargets
     ) private {
         uint256 base;
-        uint256 feePaid;
         {
-            (bool measurable, uint256 accountPost, uint256 recipientPost, uint256 exemptPost) =
-                _readTriple(pre.token, account, feeRecipient, exemptTargets);
+            (bool measurable, uint256 accountPost, uint256 exemptPost) =
+                _readPair(pre.token, account, exemptTargets);
             // 실행 도중 토큰이 읽히지 않게 됐다면 잴 수 없다. 자금을 가두지 않기 위해 통과시킨다.
             if (!measurable) return;
 
             base = accountPost >= pre.accountBalance ? 0 : pre.accountBalance - accountPost;
-            feePaid = recipientPost <= pre.recipientBalance ? 0 : recipientPost - pre.recipientBalance;
             uint256 exemptIn = exemptPost <= pre.exemptBalance ? 0 : exemptPost - pre.exemptBalance;
 
-            base = base > feePaid ? base - feePaid : 0;
+            base = base > pre.feeLeg ? base - pre.feeLeg : 0;
             base = base > exemptIn ? base - exemptIn : 0;
         }
 
+        // 올림이다. 요율이 0이 아니면 1단위 유출도 최소 1단위를 요구한다.
         uint256 required =
-            base == 0 || feeBps == 0 ? 0 : (base * feeBps + BPS_DENOMINATOR - 1) / BPS_DENOMINATOR;
+            base == 0 ? 0 : (base * ratePpb + PPB_DENOMINATOR - 1) / PPB_DENOMINATOR;
 
-        emit FeeChecked(account, pre.token, base, required, feePaid);
-        if (feePaid < required) revert FeeMissing(pre.token, required, feePaid);
+        emit FeeChecked(account, pre.token, base, required, pre.feeLeg);
+        if (pre.feeLeg < required) revert FeeMissing(pre.token, required, pre.feeLeg);
     }
 
     // ── calldata 파서 ───────────────────────────────────────────────────────
@@ -304,51 +443,110 @@ contract DeSpellFeeHook {
     }
 
     /// @dev 단건 모드: abi.encodePacked(address target, uint256 value, bytes callData).
-    function _singleTarget(bytes calldata executionCalldata)
+    function _collectSingle(bytes calldata executionCalldata, address recipient)
         private
         pure
-        returns (address[] memory targets)
+        returns (Legs memory legs)
     {
         if (executionCalldata.length < 52) revert MalformedExecution();
-        targets = new address[](1);
-        targets[0] = address(uint160(_word(executionCalldata, 0) >> 96));
+        address target = address(uint160(_word(executionCalldata, 0) >> 96));
+
+        legs.targets = new address[](1);
+        legs.amounts = new uint256[](1);
+        legs.targets[0] = target;
+        legs.interaction = !_isPlainTransfer(executionCalldata[52:]);
+        if (target == recipient) legs.native = _word(executionCalldata, 20);
+        legs.amounts[0] = _feeLegAmount(executionCalldata[52:], recipient);
     }
 
-    /// @dev 배치 모드: abi.encode(Execution[]). callData 본문은 복사하지 않고 target 자리만 읽는다.
-    function _batchTargets(bytes calldata executionCalldata)
+    /// @dev 배치 모드: abi.encode(Execution[]). 원소마다 target·value·callData를 읽어
+    ///      중복을 지운 대상 목록과 대상별 수수료 다리 합을 만든다.
+    function _collectBatch(bytes calldata executionCalldata, address recipient)
         private
         pure
-        returns (address[] memory targets)
+        returns (Legs memory legs)
     {
-        uint256 arrayOffset = _word(executionCalldata, 0);
-        uint256 count = _word(executionCalldata, arrayOffset);
-        uint256 headStart = arrayOffset + 32;
+        uint256 count = _word(executionCalldata, _word(executionCalldata, 0));
+        uint256 headStart = _word(executionCalldata, 0) + 32;
 
-        address[] memory found = new address[](MAX_TARGETS);
+        address[] memory foundTargets = new address[](MAX_TARGETS);
+        uint256[] memory foundAmounts = new uint256[](MAX_TARGETS);
         uint256 unique = 0;
 
         for (uint256 i = 0; i < count; ++i) {
-            uint256 elementOffset = _word(executionCalldata, headStart + i * 32);
-            address target = address(uint160(_word(executionCalldata, headStart + elementOffset)));
+            uint256 body = headStart + _word(executionCalldata, headStart + i * 32);
+            bytes calldata callData = _callDataOf(executionCalldata, body);
+            if (!_isPlainTransfer(callData)) legs.interaction = true;
+
+            address target = address(uint160(_word(executionCalldata, body)));
             if (target == address(0)) continue;
 
-            bool seen = false;
-            for (uint256 j = 0; j < unique; ++j) {
-                if (found[j] == target) {
-                    seen = true;
-                    break;
-                }
+            if (target == recipient) legs.native += _word(executionCalldata, body + 32);
+
+            uint256 slot = _slotFor(foundTargets, unique, target);
+            if (slot == unique) {
+                if (unique == MAX_TARGETS) revert TooManyTargets(unique + 1);
+                foundTargets[slot] = target;
+                unique += 1;
             }
-            if (seen) continue;
-            if (unique == MAX_TARGETS) revert TooManyTargets(unique + 1);
-            found[unique] = target;
-            unique += 1;
+            foundAmounts[slot] += _feeLegAmount(callData, recipient);
         }
 
-        targets = new address[](unique);
+        legs.targets = new address[](unique);
+        legs.amounts = new uint256[](unique);
         for (uint256 i = 0; i < unique; ++i) {
-            targets[i] = found[i];
+            legs.targets[i] = foundTargets[i];
+            legs.amounts[i] = foundAmounts[i];
         }
+    }
+
+    /// @dev 이미 본 대상이면 그 자리, 처음 보는 대상이면 `unique`를 돌려준다.
+    function _slotFor(address[] memory found, uint256 unique, address target)
+        private
+        pure
+        returns (uint256)
+    {
+        for (uint256 i = 0; i < unique; ++i) {
+            if (found[i] == target) return i;
+        }
+        return unique;
+    }
+
+    /// @dev 배치 원소 본문(body)에서 callData 슬라이스를 꺼낸다.
+    ///      본문 배치는 [+0] target, [+32] value, [+64] callData 오프셋이다.
+    function _callDataOf(bytes calldata executionCalldata, uint256 body)
+        private
+        pure
+        returns (bytes calldata callData)
+    {
+        uint256 offset = body + _word(executionCalldata, body + 64);
+        uint256 length = _word(executionCalldata, offset);
+        uint256 start = offset + 32;
+        if (start + length > executionCalldata.length) revert MalformedExecution();
+        callData = executionCalldata[start:start + length];
+    }
+
+    /// @dev 평범한 전송인가. calldata가 비어 있는 네이티브 전송과 정확히
+    ///      `transfer(address,uint256)` 모양인 ERC-20 전송만 평범한 전송이다. 그 밖의
+    ///      calldata가 붙은 호출은 길이와 무관하게 전부 상호작용으로 본다(fail closed).
+    function _isPlainTransfer(bytes calldata callData) private pure returns (bool) {
+        if (callData.length == 0) return true;
+        if (callData.length != TRANSFER_CALLDATA_LENGTH) return false;
+        return bytes4(callData[0:4]) == SELECTOR_TRANSFER;
+    }
+
+    /// @dev 수수료 다리로 인정하는 유일한 모양은 `transfer(recipient, amount)`다.
+    ///      길이·셀렉터·수취인이 하나라도 어긋나면 0을 돌려준다. 수취인 자리는 32바이트
+    ///      전체를 비교하므로 상위 12바이트에 쓰레기가 섞인 인코딩도 통과하지 못한다.
+    function _feeLegAmount(bytes calldata callData, address recipient)
+        private
+        pure
+        returns (uint256)
+    {
+        if (callData.length != TRANSFER_CALLDATA_LENGTH) return 0;
+        if (bytes4(callData[0:4]) != SELECTOR_TRANSFER) return 0;
+        if (_word(callData, 4) != uint256(uint160(recipient))) return 0;
+        return _word(callData, 36);
     }
 
     /// @dev 대상 목록에서 예외 대상만 추린다.
@@ -372,36 +570,34 @@ contract DeSpellFeeHook {
         }
     }
 
-    /// @dev 네이티브 하나 + 토큰으로 판정된 대상들의 잔액을 찍는다.
-    function _snapshot(
-        address[] memory targets,
-        address account,
-        address feeRecipient,
-        address[] memory exemptTargets
-    ) private view returns (Snapshot[] memory snapshots) {
-        uint256 length = targets.length;
+    /// @dev 네이티브 하나 + 토큰으로 판정된 대상들의 잔액과 수수료 다리를 묶는다.
+    function _snapshot(Legs memory legs, address account, address[] memory exemptTargets)
+        private
+        view
+        returns (Snapshot[] memory snapshots)
+    {
+        uint256 length = legs.targets.length;
         Snapshot[] memory buffer = new Snapshot[](length + 1);
-        uint256 count = 0;
 
         // 네이티브는 언제나 잰다. 대상 목록과 무관하게 값이 움직일 수 있다.
         buffer[0] = Snapshot({
             token: address(0),
             accountBalance: account.balance,
-            recipientBalance: feeRecipient.balance,
-            exemptBalance: _nativeSum(exemptTargets)
+            exemptBalance: _nativeSum(exemptTargets),
+            feeLeg: legs.native
         });
-        count = 1;
+        uint256 count = 1;
 
         for (uint256 i = 0; i < length; ++i) {
-            address token = targets[i];
-            (bool measurable, uint256 accountBalance, uint256 recipientBalance, uint256 exemptBalance)
-            = _readTriple(token, account, feeRecipient, exemptTargets);
+            address token = legs.targets[i];
+            (bool measurable, uint256 accountBalance, uint256 exemptBalance) =
+                _readPair(token, account, exemptTargets);
             if (!measurable) continue;
             buffer[count] = Snapshot({
                 token: token,
                 accountBalance: accountBalance,
-                recipientBalance: recipientBalance,
-                exemptBalance: exemptBalance
+                exemptBalance: exemptBalance,
+                feeLeg: legs.amounts[i]
             });
             count += 1;
         }
@@ -412,33 +608,26 @@ contract DeSpellFeeHook {
         }
     }
 
-    /// @dev 한 토큰에 대해 계정·수취인·예외 대상 합계를 한 번에 읽는다.
+    /// @dev 한 토큰에 대해 계정 잔액과 예외 대상 합계를 읽는다.
     ///      token이 0이면 네이티브 잔액이고 언제나 잴 수 있다.
-    function _readTriple(
-        address token,
-        address account,
-        address feeRecipient,
-        address[] memory exemptTargets
-    )
+    function _readPair(address token, address account, address[] memory exemptTargets)
         private
         view
-        returns (bool measurable, uint256 accountBalance, uint256 recipientBalance, uint256 exemptBalance)
+        returns (bool measurable, uint256 accountBalance, uint256 exemptBalance)
     {
         if (token == address(0)) {
-            return (true, account.balance, feeRecipient.balance, _nativeSum(exemptTargets));
+            return (true, account.balance, _nativeSum(exemptTargets));
         }
 
         bool ok;
         (ok, accountBalance) = _balanceOf(token, account);
-        if (!ok) return (false, 0, 0, 0);
-        (ok, recipientBalance) = _balanceOf(token, feeRecipient);
-        if (!ok) return (false, 0, 0, 0);
+        if (!ok) return (false, 0, 0);
 
         uint256 length = exemptTargets.length;
         for (uint256 i = 0; i < length; ++i) {
             uint256 balance;
             (ok, balance) = _balanceOf(token, exemptTargets[i]);
-            if (!ok) return (false, 0, 0, 0);
+            if (!ok) return (false, 0, 0);
             exemptBalance += balance;
         }
         measurable = true;
