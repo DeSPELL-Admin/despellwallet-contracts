@@ -13,6 +13,7 @@ contract MockERC20 {
     bool public balanceBroken;
 
     error InsufficientBalance();
+    error InsufficientAllowance();
     error BalanceUnavailable();
 
     function mint(address to, uint256 amount) external {
@@ -42,6 +43,16 @@ contract MockERC20 {
 
     function allowance(address holder, address spender) external view returns (uint256) {
         return allowances[holder][spender];
+    }
+
+    /// @notice 승인 한도를 깎으며 옮긴다. 라우터가 계정에서 입력 토큰을 당겨 가는 자리를
+    ///         흉내 내려고 둔다.
+    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        uint256 allowed = allowances[from][msg.sender];
+        if (allowed < amount) revert InsufficientAllowance();
+        allowances[from][msg.sender] = allowed - amount;
+        _move(from, to, amount);
+        return true;
     }
 
     /// @notice transfer와 같은 일을 하지만 셀렉터가 다르다. 훅이 "상호작용"으로 분류하는
@@ -121,5 +132,34 @@ contract MockFeeOnTransferERC20 {
         if (current < amount) revert InsufficientBalance();
         balances[from] = current - amount;
         balances[to] += amount - (amount * TAX_BPS) / 10_000;
+    }
+}
+
+/**
+ * @notice 신뢰 라우터 자리에 세우는 최소 라우터. DeSpell 라우터의 성질 셋을 흉내 낸다.
+ *         ① 입력 토큰을 allowance로 당겨 온다.
+ *         ② **받은 것을 같은 호출 안에서 전부 내보낸다.** 입력은 DEX로, 출력은 사용자에게.
+ *            그래서 호출이 끝나면 라우터의 잔액은 두 토큰 모두 0이다. 훅의 예외 목록
+ *            (`setExempt`)이 라우터에는 소용없다는 사실이 이 성질에서 나온다.
+ *         ③ `balanceOf`가 없다. 훅의 잔액 탐침이 이 주소를 토큰으로 보지 않는 것이 맞다.
+ *         수수료는 이 목이 떼지 않는다. 훅이 이 배치를 검사하지 않는지만 보는 시험용이다.
+ */
+contract MockRouter {
+    /// @notice 유동성을 대는 상대. 입력 토큰은 여기로 가고 출력 토큰은 여기서 온다.
+    address public dex;
+
+    function setDex(address value) external {
+        dex = value;
+    }
+
+    function swap(address tokenIn, uint256 amountIn, address tokenOut, uint256 amountOut)
+        external
+        returns (bool)
+    {
+        MockERC20(tokenIn).transferFrom(msg.sender, address(this), amountIn);
+        MockERC20(tokenIn).transfer(dex, amountIn);
+        MockERC20(tokenOut).transferFrom(dex, address(this), amountOut);
+        MockERC20(tokenOut).transfer(msg.sender, amountOut);
+        return true;
     }
 }

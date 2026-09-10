@@ -1,7 +1,7 @@
-# DeSpellFeeHook v2 설치 규격 (ACCT-01/02)
+# DeSpellFeeHook v3 설치 규격 (ACCT-01/02)
 
 Kernel v3.3(`accountId` = `kernel.advanced.v0.3.3`) 소스에서 직접 확인한 사실과
-2026-09-09 파운더 확정 사항만 적는다. TypeScript 쪽(`lib/account/modules.ts`,
+2026-09-09·2026-09-10 파운더 확정 사항만 적는다. TypeScript 쪽(`lib/account/modules.ts`,
 `lib/account/fee-hook.ts`, `features/account/passkey-account.ts`)이 인코더를 맞출 때 이 문서가
 기준이다. 문서 계약상 이 파일은 임시 인계용이며, 병합되면 내용은
 `docs/reference/ENGINEERING.md` 6장으로 옮기고 이 파일은 지운다.
@@ -33,6 +33,97 @@ v2에서 계정 주소의 입력은 전부 영구 상수다. 패스키 공개키
 | 이더리움 메인넷 | 명목 0.0000001% | 1, 다만 체인 1에서는 징수하지 않는다 |
 
 bps로는 0.00001% 같은 값을 적을 수 없어서 단위를 ppb로 바꿨다. 상한은 10,000,000 ppb(1%)다.
+
+## 0.1 v3가 v2에 더한 것 하나: 신뢰 라우터 규칙 (2026-09-10 파운더 확정 FD6)
+
+v2의 규칙·산식·저장소 정책은 전부 그대로다. 저장소 매핑 하나와 owner 함수 하나, 그리고
+`preCheck`의 조기 반환 한 줄이 늘었다. 왜 그것이 필요한지부터 적는다.
+
+### 왜 예외 목록으로는 안 되는가
+
+`PRODUCT.md` §15.12는 "라우터를 수수료 훅의 예외 대상 목록에 올려 같은 수수료를 두 번 걷지
+않습니다"라고 적었는데 **훅 코드로는 그것이 성립하지 않는다.** 예외 처리는 예외 대상의 잔액
+**증가분**을 기준에서 빼는 방식이다.
+
+```
+exemptIn = exemptPost - exemptPre        // 예외 대상들의 balanceOf 합계 델타
+base     = netOut - feePaid - exemptIn
+```
+
+ERC-4626 금고처럼 자금이 **머무는** 대상에는 맞다. 그런데 라우터는 받은 것을 같은 트랜잭션
+안에서 전부 내보내므로 `exemptPost == exemptPre == 0`이고 `exemptIn = 0`이다. 계정이
+1,000 USDC를 라우터에 보내고 WETH를 돌려받으면 훅은 `base = 1000`으로 보고 수수료 다리가
+없다며 `FeeMissing`으로 배치 전체를 되돌린다. 라우터가 이미 수수료를 뗐다는 사실을 훅은 알 수
+없다.
+
+**게다가 이 결함은 배치 모양에 따라 나타났다 사라진다.** 훅이 잔액을 재는 토큰은 "배치 안에서
+호출 대상으로 등장하면서 `balanceOf`에 답하는 주소"뿐이다.
+
+| 배치 모양 | 재는 토큰 | v2의 결과 |
+| --- | --- | --- |
+| `[approve(USDC, router), router.swap(...)]` | USDC(대상으로 등장) | `base = 1000` -> **`FeeMissing` 리버트** |
+| `[router.swap(...)]` (allowance가 이미 있음) | 없음(라우터는 `balanceOf`가 없다) | `base = 0` -> 통과 |
+| `[PERMIT2.approve(USDC, router, ...), router.swap(...)]` | 없음(Permit2도 `balanceOf`가 없다) | 통과 |
+
+미리 승인해 둔 계정으로 시험하면 통과하고 정확 금액 승인을 배치에 넣는 순간 되돌아간다.
+**우연히 결함을 피한 시험이 합격 보고를 내는 구조**라 규칙을 명시적으로 박는 것 외에 안전한
+길이 없다. (같은 관찰이 훅의 별개 성질도 드러낸다. **ERC-20 유출은 그 토큰 계약이 배치 안의
+호출 대상일 때만 과금된다.** 상시 allowance로 DEX를 직접 부르는 배치는 수수료가 걷히지 않는다.
+사용자 자금 위험이 아니라 우리 수수료만 새는 쪽이라 기존 설계 철학과 어긋나지 않는다.)
+
+### 규칙
+
+`preCheck`가 대상을 다 모으고 `legs.interaction == true`를 확인한 뒤, 배치의 상호작용 호출이
+**전부** 다음 둘 중 하나이면 빈 hookData를 돌려준다. 검사도 스냅숏도 없다.
+
+- **(가)** 대상이 `routerTrusted[target] == true`인 호출.
+- **(나)** 정확히 `approve(address,uint256)` 모양(셀렉터 `0x095ea7b3`, calldata 68바이트)이고
+  spender가 신뢰 라우터인 호출. spender 자리는 32바이트 전체를 보므로 상위 12바이트에 쓰레기가
+  섞인 인코딩은 인정하지 않는다(fail closed).
+
+**"하나라도"가 아니라 "전부"다.** 아니면 `[router.swap(1 wei), evilDex.swap(전액)]`으로 검사를
+통째로 건너뛸 수 있다. 평범한 전송과 네이티브 전송은 애초에 상호작용이 아니므로 같은 배치에
+섞여 있어도 규칙을 깨지 않는다. 신뢰 라우터가 아닌 spender에게 주는 approve가 하나라도 있으면
+그 배치는 v2와 똑같이 검사받는다.
+
+순서 하나를 밝혀 둔다. **대상 20개 상한(`TooManyTargets`)이 이 규칙보다 먼저 걸린다.** 서로 다른
+대상이 21개인 배치는 전부 신뢰 라우터라도 되돌아간다. 규칙을 조기 반환으로 둔 대가이고, 라우터
+경로의 배치는 대상이 라우터와 토큰 몇 개뿐이라 실무에서 닿을 자리가 아니다.
+
+### 분업
+
+| 경로 | 수수료 징수자 | 훅의 역할 |
+| --- | --- | --- |
+| 라우터를 지나는 스왑·브릿지·예치(모든 지갑 종류) | **라우터** | 서지 않는다(이 규칙으로 통과) |
+| 라우터가 없는 체인·아직 안 덮은 프로토콜과 Kernel 계정이 직접 상호작용 | 배치 안의 수수료 다리 | **보험. 다리가 없으면 되돌린다** |
+| 전송·배치 전송·모으기 | 없음(무료) | 검사 자체를 하지 않는다(`legs.interaction == false`) |
+| 이더리움 메인넷 | 없음 | `block.chainid == 1`에서 자진 통과 |
+| 훅을 떼어 낸 Kernel 계정, 외부 지갑 | **라우터** | 존재하지 않는다 |
+
+훅은 중복되지도 폐기되지도 않는다. 라우터가 덮는 면이 커질수록 훅이 도는 횟수는 줄고, 훅은
+"라우터를 안 쓰는 경로"라는 잔여 면적의 보험으로 정확히 남는다.
+
+### 왜 지금 넣었는가
+
+계정 주소는 (팩토리, 구현, initData, salt)의 순수 함수이고 initData 안에 **훅 주소**가 들어간다.
+훅 코드를 새 주소로 다시 배포하는 순간 기존 사용자 전원의 계정 주소가 바뀐다. 훅은 프록시가
+아니다. 지금은 훅이 미배포이고 첫 설치 대상이 Base Sepolia 하나이므로, **메인넷 계정이 하나라도
+생기기 전**이 이 규칙을 넣을 수 있는 마지막 시점이었다. 이 창이 닫혔다면 남는 길은 라우터가
+자기 수수료를 영구 면제하도록 박아 두거나 `setFeePolicy(recipient, 0)`으로 훅을 전역 비활성화하는
+것뿐이었다.
+
+### 운영: 라우터 하나를 추가하는 일
+
+```
+setRouterTrusted(address router, bool trusted)   // owner 전용, 0 주소 거부
+event RouterTrustSet(address indexed router, bool trusted)
+```
+
+**owner가 체인마다 한 번씩 불러야 한다.** 라우터도 CREATE2로 배포해 주소가 전 체인에서 같으므로
+넘기는 주소는 어느 체인에서나 한 값이고, 저장소가 체인마다 따로이므로 **부르는 횟수만 체인 수만큼**
+이다. 빠뜨린 체인은 그 체인의 라우터 배치가 전부 되돌아가는 상태가 되므로
+`FEE_HOOK_ROUTER=<라우터> node scripts/verify-fee-hook.mjs`의 `router` 열로 전 체인을 한 번에
+확인한다.
 
 ## 1. 훅은 단독 설치로는 절대 돌지 않는다
 
@@ -162,7 +253,8 @@ function postCheck(bytes calldata hookData) external payable;
 | 8 | callType이 단건·배치가 아님(`0xfe` 등) | 통과 | 값이 움직이지 않는다 |
 | 9 | 서로 다른 대상이 21개째 | **되돌림** `TooManyTargets` | 조용히 자르면 21번째 대상으로 수수료를 피할 수 있다 |
 | 10 | 배치에 **상호작용 호출이 하나도 없음** | 통과 | 평범한 전송에는 수수료가 없다 |
-| 11 | 그 밖 | 스냅숏을 찍고 `postCheck`가 검사 | |
+| 11 | 상호작용이 **전부** 신뢰 라우터 호출이거나 신뢰 라우터를 spender로 하는 `approve` | 통과 | 라우터가 거래 안에서 이미 수수료를 뗐다(0.1절) |
+| 12 | 그 밖 | 스냅숏을 찍고 `postCheck`가 검사 | |
 
 ### 4.1 무엇이 "평범한 전송"이고 무엇이 "상호작용"인가
 
@@ -239,6 +331,10 @@ TypeScript의 수수료 계산기는 같은 올림을 써야 한다.
   수수료를 놓치는 쪽이 낫다.
 - 예외 대상(`exempt`)으로 흘러간 금액은 기준에서 빠진다. DeFi 예치가 0 수수료인 이유가
   이 목록이며, owner가 `setExempt(address,bool)`로 관리한다.
+- 신뢰 라우터(`routerTrusted`)는 **다른 장치다.** 예외 목록이 "그 대상이 받은 금액을 기준에서
+  뺀다"라면, 신뢰 라우터는 "그 배치는 검사 자체를 하지 않는다"이다. 라우터는 받은 것을 같은
+  트랜잭션 안에서 전부 내보내 예외 목록에 잡히는 금액이 0이라 이 장치가 따로 필요하다(0.1절).
+  owner가 `setRouterTrusted(address,bool)`로 체인마다 관리한다.
 
 ## 7. 훅 ABI
 
@@ -254,11 +350,13 @@ feeRecipient() view -> address
 feeRatePpb() view -> uint32
 installed(address account) view -> bool
 exempt(address target) view -> bool
+routerTrusted(address router) view -> bool
 owner() view -> address
 
 constructor(address initialOwner, address initialFeeRecipient, uint32 initialFeeRatePpb)
 setFeePolicy(address recipient, uint32 ratePpb)   owner 전용
 setExempt(address target, bool allowed)           owner 전용
+setRouterTrusted(address router, bool trusted)    owner 전용, 체인마다 한 번씩
 transferOwnership(address newOwner)               owner 전용
 
 event FeeChecked(address indexed account, address indexed token, uint256 base, uint256 required, uint256 paid)
@@ -266,6 +364,7 @@ event FeePolicyChanged(address feeRecipient, uint32 feeRatePpb)
 event FeeHookInstalled(address indexed account)
 event FeeHookUninstalled(address indexed account)
 event ExemptSet(address indexed target, bool allowed)
+event RouterTrustSet(address indexed router, bool trusted)
 event OwnershipTransferred(address indexed previousOwner, address indexed newOwner)
 
 error NotOwner()
@@ -311,9 +410,11 @@ data = salt(32바이트) ++ creationCode ++ abi.encode(initialOwner, initialFeeR
 address = keccak256(0xff ++ 프록시주소 ++ salt ++ keccak256(initcode))[12:]
 ```
 
-- 기본 salt는 `keccak256("despell-fee-hook-v2")` =
-  `0x7ac7988b4a64bc132f94cf8da4a4557a28435aa595890101e11d3d6aa5a1880c`.
+- 기본 salt는 `keccak256("despell-fee-hook-v3")` =
+  `0xb41451d92335b916feb2c3bcf871efc7e1e1e38caa938239b41189b894397444`.
   배포 스크립트가 실행할 때마다 이 값을 화면에 찍는다.
+- **v2 salt에서 바뀌었다.** v3는 코드가 다르므로 initcode도 다르고, salt까지 버전을 따라가게 해
+  주소가 확실히 갈리도록 했다. 아래 「v3 재배포」를 본다.
 - **생성자 인자도 initcode의 일부다.** owner·수취인·요율 중 하나라도 체인마다 다르면 주소가
   갈라지고, 훅 주소가 갈라지면 사용자의 계정 주소도 갈라진다.
   `tests/fee-hook-contract.test.ts`의 "생성자 인자가 하나라도 다르면 예측 주소가 갈라진다"가
@@ -343,6 +444,22 @@ address = keccak256(0xff ++ 프록시주소 ++ salt ++ keccak256(initcode))[12:]
    전 체인의 값이 같은지 확인한다. 인자로 체인 번호를 주면 그 체인만 본다.
 6. `NEXT_PUBLIC_FEE_HOOK_ADDRESS_<chainId>`에 주소를 넣는다. 전 체인이 같은 값이다.
 7. 예외 대상(ERC-4626 금고 등)을 `setExempt(address,bool)`로 등록한다.
+8. DeSpell 라우터가 배포된 체인이면 `setRouterTrusted(라우터, true)`를 **그 체인에서 한 번**
+   부른다. 라우터 주소는 전 체인이 같지만 저장소는 체인마다 따로다.
+
+#### v3 재배포 (파운더가 해야 하는 일)
+
+훅 코드가 바뀌었으므로 **주소가 바뀐다.** 그리고 계정 주소는 훅 주소의 함수이므로
+**Base Sepolia에 이미 만들어진 시험 계정은 설계상 고아가 된다.** 시험망이고 첫 설치 대상이
+Base Sepolia 하나뿐인 지금이 이 교체를 할 수 있는 마지막 시점이라 그대로 진행한다.
+
+```
+FEE_HOOK_DEPLOYER_KEY=<key> FEE_HOOK_OWNER=0x31A78ae6547f273AE9a2D405C67E024642E2BCdd \
+  node --experimental-strip-types scripts/deploy-fee-hook.mjs 84532
+```
+
+그다음 앱 환경변수 `NEXT_PUBLIC_FEE_HOOK_ADDRESS`를 새 주소로 바꾼다(체인별 이름이 아니라 값
+하나다). 옛 주소의 훅은 그대로 체인 위에 남지만 아무도 결속하지 않으므로 방치해도 된다.
 
 #### GIWA Sepolia(91342)도 위 절차를 그대로 쓴다
 
@@ -430,19 +547,28 @@ USDC·USDT처럼 차단 목록이 있는 토큰이 수취인 주소를 막으면
 
 | 배치 | preCheck | postCheck | 합계 |
 | --- | --- | --- | --- |
-| 상호작용, 토큰 대상 1개 | 23,014 | 10,811 | 33,825 |
-| 상호작용, 토큰 대상 3개 | 50,839 | 21,699 | 72,538 |
-| 상호작용, 토큰 대상 5개 | 79,886 | 32,589 | 112,475 |
-| 평범한 전송 5건(상호작용 없음) | 19,818 | 0 | 19,818 |
-| 체인 1(전 체인 공통 바이트코드) | 1,236 | 0 | 1,236 |
+| 상호작용, 토큰 대상 1개 | 25,759 | 10,833 | 36,592 |
+| 상호작용, 토큰 대상 3개 | 53,723 | 21,765 | 75,488 |
+| 상호작용, 토큰 대상 5개 | 82,908 | 32,699 | 115,607 |
+| 평범한 전송 5건(상호작용 없음) | 19,887 | 0 | 19,887 |
+| **신뢰 라우터 배치**(`[approve, router.swap]`) | **12,122** | **0** | **12,122** |
+| 같은 배치를 신뢰 목록 없이 검사할 때 | 31,506 | 10,833 | 42,339 |
+| 체인 1(전 체인 공통 바이트코드) | 1,258 | 0 | 1,258 |
 
 토큰 하나가 늘 때마다 약 19,700가스가 붙는다. 상한인 20개 대상이면 대략 410,000가스다.
-v1(토큰 1개 36,458 / 3개 76,682 / 5개 118,140)보다 조금 싸졌다. 수취인 잔액을 더 이상
-읽지 않아 토큰마다 `balanceOf` 탐침이 pre·post 각각 한 번씩 줄었기 때문이다.
+v1(토큰 1개 36,458 / 3개 76,682 / 5개 118,140)보다 여전히 싸다.
+
+**신뢰 라우터 규칙이 붙인 비용은 배치당 저장소 읽기 한 번이다.** 규칙이 한 번 깨지면
+(신뢰 라우터가 아닌 상호작용을 하나 보면) 그 배치의 나머지 호출에서는 `routerTrusted`를 아예
+읽지 않는다. 그래서 라우터를 하나도 등록하지 않은 체인의 상호작용 배치는 v2 대비 대상 개수와
+무관하게 약 2,800~3,100가스만 는다(1개 33,825 -> 36,592, 5개 112,475 -> 115,607).
+
+**반대로 라우터 경로는 훨씬 싸진다.** 같은 `[approve, router.swap]` 배치가 검사받으면 42,339,
+신뢰 목록에 있으면 12,122이다. 스냅숏도 `balanceOf` 탐침도 `postCheck`도 없기 때문이다.
 
 전송만 든 배치는 잔액 탐침을 한 번도 하지 않지만 calldata를 훑는 값과 저장소 읽기
 세 번(`installed`, `feeRatePpb`, `feeRecipient`)은 든다. 그래서 0이 아니라 약 2만 가스다.
-체인 1은 저장소 두 번만 읽고 빠지므로 1,236가스다. L2에서 상호작용에 3만~11만 가스를
+체인 1은 저장소 두 번만 읽고 빠지므로 1,258가스다. L2에서 상호작용에 3만~12만 가스를
 더 쓰는 것은 감당할 수준이고, 이더리움 메인넷에서 징수하지 않기로 한 근거가 이 표다.
 
 **아직 재지 않은 값 하나.** 훅 플러그인을 넘기면 SDK가 모든 UserOperation의 callData를
@@ -451,8 +577,11 @@ v1(토큰 1개 36,458 / 3개 76,682 / 5개 118,140)보다 조금 싸졌다. 수�
 
 ## 12. 관리 키 위험
 
-owner가 요율·수취인·예외 목록을 쥔다. 클라이언트는 수취인을 빌드타임 환경 변수에서 읽고
-체인에서 읽지 않으므로, **owner 키가 털려도 자금 탈취는 불가능하고 실행 거부(DoS)만 가능하다.**
+owner가 요율·수취인·예외 목록·신뢰 라우터 목록을 쥔다. 클라이언트는 수취인을 빌드타임 환경
+변수에서 읽고 체인에서 읽지 않으므로, **owner 키가 털려도 자금 탈취는 불가능하고 실행
+거부(DoS)만 가능하다.** 신뢰 라우터 목록도 마찬가지다. 공격자가 임의 주소를 신뢰 라우터로
+올리면 그 주소를 지나는 배치에서 **우리 수수료가 걷히지 않을 뿐** 사용자 자금은 그 배치를
+승인한 사용자 서명 밖으로 나가지 않는다. 훅은 어떤 목록으로도 호출을 추가하지 못한다.
 최악의 경우 공격자가 요율을 1%로 올리거나 수취인을 자기 주소로 바꿔 상호작용 배치를 전부
 되돌리게 만들 수 있다. 그때도 사용자는 평범한 전송으로 자금을 옮길 수 있고(수수료 없음),
 훅을 떼는 관리 호출도 그대로 지나간다(9.4절). 훅은 어떤 경우에도 자금을 옮기지 않는다.

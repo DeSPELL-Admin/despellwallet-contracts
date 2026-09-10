@@ -48,6 +48,52 @@ pragma solidity 0.8.28;
  *     호출)·브릿지·예치는 검사를 받는다. 승인(`approve`)은 값을 옮기지 않지만 규칙을
  *     단순하게 두려고 상호작용으로 분류한다. 유출이 0이면 요구액도 0이라 결과는 같다.
  *
+ * ## v3에서 더한 것 하나: 신뢰 라우터 규칙 (2026-09-10 파운더 확정 FD6)
+ *
+ * DeSpell 라우터(`ROUTER-01`)는 스왑·브릿지·예치를 거래 한 건으로 실행하면서 그 거래 안에서
+ * 수수료를 먼저 뗀다. 그러면 같은 행동에 훅이 또 수수료를 요구하면 안 된다. 원래 계획은
+ * 라우터를 예외 목록(`exempt`)에 올리는 것이었는데 **그 방법은 이 훅에서 동작하지 않는다.**
+ * 예외 처리는 예외 대상의 잔액 증가분을 기준에서 빼는 방식인데, 라우터는 같은 트랜잭션 안에서
+ * 받은 것을 전부 내보내므로 `exemptPost == exemptPre == 0`이고 빼 줄 것이 없다. 계정이
+ * 1,000 USDC를 라우터에 보내고 WETH를 돌려받으면 훅은 `base = 1000`으로 보고 수수료 다리가
+ * 없다며 `FeeMissing`으로 배치 전체를 되돌린다.
+ *
+ * 게다가 이 결함은 배치 모양에 따라 나타났다 사라진다. 훅이 잔액을 재는 토큰은 "배치 안에서
+ * 호출 대상으로 등장하면서 `balanceOf`에 답하는 주소"뿐이다. 그래서
+ * `[approve(USDC, router), router.swap(...)]`은 USDC가 대상으로 등장해 되돌아가고,
+ * allowance를 미리 넣어 둔 `[router.swap(...)]`은 잴 토큰이 없어 통과한다. 우연히 통과하는
+ * 시험이 합격 보고를 내는 구조라 규칙을 명시적으로 박는 것 외에 안전한 길이 없다.
+ *
+ * **규칙.** 배치의 상호작용 호출이 **전부** 다음 둘 중 하나이면 훅은 빈 hookData를 돌려주고
+ * 스냅숏도 찍지 않는다.
+ *
+ *   (가) 대상이 `routerTrusted[target] == true`인 호출
+ *   (나) `approve(address,uint256)`(셀렉터 `0x095ea7b3`, calldata 정확히 68바이트)이면서
+ *        spender가 신뢰 라우터인 호출
+ *
+ * **"하나라도"가 아니라 "전부"다.** 아니면 `[router.swap(1 wei), evilDex.swap(전액)]`으로
+ * 검사를 통째로 건너뛸 수 있다. 평범한 전송과 네이티브 전송은 애초에 상호작용이 아니므로
+ * 같은 배치에 섞여 있어도 규칙을 깨지 않는다. 신뢰 라우터가 아닌 spender에게 주는 approve가
+ * 하나라도 있으면 그 배치는 v2와 똑같이 검사받는다.
+ *
+ * **분업.**
+ *
+ *  | 경로 | 수수료 징수자 | 훅의 역할 |
+ *  |---|---|---|
+ *  | 라우터를 지나는 스왑·브릿지·예치(모든 지갑 종류) | 라우터 | 서지 않는다(이 규칙으로 통과) |
+ *  | 라우터가 없는 체인·아직 안 덮은 프로토콜과 직접 상호작용 | 배치 안의 수수료 다리 | 보험. 다리가 없으면 되돌린다 |
+ *  | 전송·배치 전송·모으기 | 없음(무료) | 검사 자체를 하지 않는다 |
+ *  | 이더리움 메인넷 | 없음 | `block.chainid == 1`에서 자진 통과 |
+ *
+ * **왜 지금인가.** 계정 주소는 (팩토리, 구현, initData, salt)의 순수 함수이고 initData 안에
+ * 훅 주소가 들어간다. 훅을 새 주소로 다시 배포하는 순간 기존 사용자 전원의 계정 주소가 바뀐다.
+ * 훅은 프록시가 아니다. 메인넷 계정이 하나라도 생기기 전이 이 규칙을 넣을 수 있는 마지막
+ * 시점이라 지금 넣는다.
+ *
+ * **운영.** 라우터를 하나 추가하려면 owner가 **체인마다 한 번씩** `setRouterTrusted`를 불러야
+ * 한다. 라우터도 CREATE2로 배포해 주소가 전 체인에서 같으므로, 넘기는 주소는 어느 체인에서나
+ * 한 값이고 부르는 횟수만 체인 수만큼이다.
+ *
  * ## calldata로 수수료를 세기 때문에 생기는 규칙
  *
  *  - **수수료 다리는 수취인에게 가는 직접 `transfer`여야 한다.** `transferFrom`도, 중개
@@ -139,6 +185,12 @@ contract DeSpellFeeHook {
     /// @dev transfer(address,uint256) calldata의 정확한 길이. 4 + 32 + 32.
     uint256 internal constant TRANSFER_CALLDATA_LENGTH = 68;
 
+    /// @dev ERC-20 approve(address,uint256). 신뢰 라우터 규칙이 인정하는 유일한 승인 모양이다.
+    bytes4 internal constant SELECTOR_APPROVE = 0x095ea7b3;
+
+    /// @dev approve(address,uint256) calldata의 정확한 길이. 4 + 32 + 32.
+    uint256 internal constant APPROVE_CALLDATA_LENGTH = 68;
+
     /// @dev ExecMode 첫 바이트(callType). Kernel types/Constants.sol과 같은 값이다.
     bytes1 internal constant CALLTYPE_SINGLE = 0x00;
     bytes1 internal constant CALLTYPE_BATCH = 0x01;
@@ -166,6 +218,9 @@ contract DeSpellFeeHook {
         uint256 native;
         /// @dev 평범한 전송이 아닌 호출이 하나라도 있었는가. 없으면 검사 자체를 하지 않는다.
         bool interaction;
+        /// @dev 그 상호작용 중 신뢰 라우터가 아닌 것이 하나라도 있었는가.
+        ///      상호작용이 있는데 이 값이 거짓이면 라우터가 이미 수수료를 뗀 배치라 통과시킨다.
+        bool nonRouterInteraction;
     }
 
     /// @notice preCheck가 찍은 토큰 하나의 상태. token이 0이면 네이티브다.
@@ -195,6 +250,11 @@ contract DeSpellFeeHook {
     ///         DeFi 예치(ERC-4626 금고 등)가 0 수수료인 이유가 이 목록이다.
     mapping(address target => bool allowed) public exempt;
 
+    /// @notice 신뢰 라우터. 배치의 상호작용이 전부 이 목록의 라우터(또는 그 라우터를 spender로
+    ///         하는 approve)이면 훅은 검사하지 않는다. 라우터가 거래 안에서 이미 수수료를
+    ///         뗐기 때문이다. 체인마다 owner가 한 번씩 등록해야 한다.
+    mapping(address router => bool trusted) public routerTrusted;
+
     /// @notice 정책과 예외 목록의 관리 키. 생성자 인자로 정한다.
     address public owner;
 
@@ -207,6 +267,7 @@ contract DeSpellFeeHook {
     event FeeHookInstalled(address indexed account);
     event FeeHookUninstalled(address indexed account);
     event ExemptSet(address indexed target, bool allowed);
+    event RouterTrustSet(address indexed router, bool trusted);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
 
     // ── 오류 ────────────────────────────────────────────────────────────────
@@ -278,6 +339,21 @@ contract DeSpellFeeHook {
         if (target == address(0)) revert ZeroAddress();
         exempt[target] = allowed;
         emit ExemptSet(target, allowed);
+    }
+
+    /**
+     * @notice 신뢰 라우터를 넣고 뺀다. 예외 목록(`setExempt`)과는 다른 장치다.
+     *         예외 목록은 "그 대상이 받은 금액을 기준에서 뺀다"이고, 이쪽은
+     *         "그 배치는 라우터가 이미 수수료를 뗐으니 검사 자체를 하지 않는다"이다.
+     *         라우터는 받은 것을 같은 트랜잭션 안에서 전부 내보내므로 예외 목록으로는
+     *         뺄 금액이 잡히지 않아 이 장치가 따로 필요하다.
+     * @dev 라우터 주소는 CREATE2라 전 체인에서 같지만, 저장소는 체인마다 따로이므로
+     *      **체인마다 한 번씩** 불러야 한다.
+     */
+    function setRouterTrusted(address router, bool trusted) external onlyOwner {
+        if (router == address(0)) revert ZeroAddress();
+        routerTrusted[router] = trusted;
+        emit RouterTrustSet(router, trusted);
     }
 
     // ── ERC-7579 모듈 규약 ──────────────────────────────────────────────────
@@ -360,6 +436,11 @@ contract DeSpellFeeHook {
 
         // 평범한 전송만 들어 있는 배치는 수수료가 없다. 잔액 탐침도 하지 않고 여기서 끝난다.
         if (!legs.interaction) return "";
+
+        // 신뢰 라우터 규칙(v3). 상호작용이 전부 신뢰 라우터 호출이거나 신뢰 라우터를 spender로
+        // 하는 approve이면 라우터가 거래 안에서 이미 수수료를 뗀 것이므로 검사하지 않는다.
+        // 하나라도 다른 상호작용이 섞이면 v2와 똑같이 배치 전체를 검사한다.
+        if (!legs.nonRouterInteraction) return "";
 
         address[] memory exemptTargets = _exemptSubset(legs.targets);
         return abi.encode(msg.sender, ratePpb, exemptTargets, _snapshot(legs, msg.sender, exemptTargets));
@@ -445,25 +526,29 @@ contract DeSpellFeeHook {
     /// @dev 단건 모드: abi.encodePacked(address target, uint256 value, bytes callData).
     function _collectSingle(bytes calldata executionCalldata, address recipient)
         private
-        pure
+        view
         returns (Legs memory legs)
     {
         if (executionCalldata.length < 52) revert MalformedExecution();
         address target = address(uint160(_word(executionCalldata, 0) >> 96));
+        bytes calldata callData = executionCalldata[52:];
 
         legs.targets = new address[](1);
         legs.amounts = new uint256[](1);
         legs.targets[0] = target;
-        legs.interaction = !_isPlainTransfer(executionCalldata[52:]);
+        if (!_isPlainTransfer(callData)) {
+            legs.interaction = true;
+            if (!_isTrustedRouterCall(target, callData)) legs.nonRouterInteraction = true;
+        }
         if (target == recipient) legs.native = _word(executionCalldata, 20);
-        legs.amounts[0] = _feeLegAmount(executionCalldata[52:], recipient);
+        legs.amounts[0] = _feeLegAmount(callData, recipient);
     }
 
     /// @dev 배치 모드: abi.encode(Execution[]). 원소마다 target·value·callData를 읽어
     ///      중복을 지운 대상 목록과 대상별 수수료 다리 합을 만든다.
     function _collectBatch(bytes calldata executionCalldata, address recipient)
         private
-        pure
+        view
         returns (Legs memory legs)
     {
         uint256 count = _word(executionCalldata, _word(executionCalldata, 0));
@@ -476,9 +561,17 @@ contract DeSpellFeeHook {
         for (uint256 i = 0; i < count; ++i) {
             uint256 body = headStart + _word(executionCalldata, headStart + i * 32);
             bytes calldata callData = _callDataOf(executionCalldata, body);
-            if (!_isPlainTransfer(callData)) legs.interaction = true;
-
             address target = address(uint160(_word(executionCalldata, body)));
+            if (!_isPlainTransfer(callData)) {
+                legs.interaction = true;
+                // 이미 신뢰 라우터가 아닌 상호작용을 봤으면 더 볼 이유가 없다. 규칙이 "전부"라
+                // 한 번 깨지면 되돌릴 수 없고, 그만큼 저장소 읽기도 아낀다. 라우터를 하나도
+                // 등록하지 않은 체인에서는 배치당 저장소 읽기가 딱 한 번이다.
+                if (!legs.nonRouterInteraction && !_isTrustedRouterCall(target, callData)) {
+                    legs.nonRouterInteraction = true;
+                }
+            }
+
             if (target == address(0)) continue;
 
             if (target == recipient) legs.native += _word(executionCalldata, body + 32);
@@ -533,6 +626,24 @@ contract DeSpellFeeHook {
         if (callData.length == 0) return true;
         if (callData.length != TRANSFER_CALLDATA_LENGTH) return false;
         return bytes4(callData[0:4]) == SELECTOR_TRANSFER;
+    }
+
+    /// @dev 신뢰 라우터로 인정하는 상호작용인가. 둘 중 하나여야 참이다.
+    ///      (가) 대상 자체가 신뢰 라우터.
+    ///      (나) 정확히 `approve(address,uint256)` 모양이고 spender가 신뢰 라우터.
+    ///      spender 자리는 32바이트 전체를 보므로 상위 12바이트에 쓰레기가 섞인 인코딩은
+    ///      신뢰 라우터로 인정하지 않는다(fail closed. 그 배치는 그냥 검사받는다).
+    function _isTrustedRouterCall(address target, bytes calldata callData)
+        private
+        view
+        returns (bool)
+    {
+        if (routerTrusted[target]) return true;
+        if (callData.length != APPROVE_CALLDATA_LENGTH) return false;
+        if (bytes4(callData[0:4]) != SELECTOR_APPROVE) return false;
+        uint256 spender = _word(callData, 4);
+        if (spender > type(uint160).max) return false;
+        return routerTrusted[address(uint160(spender))];
     }
 
     /// @dev 수수료 다리로 인정하는 유일한 모양은 `transfer(recipient, amount)`다.
