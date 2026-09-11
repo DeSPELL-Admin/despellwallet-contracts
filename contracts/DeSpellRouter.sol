@@ -96,12 +96,28 @@ pragma solidity 0.8.28;
  *      `evmVersion = cancun` for the same reason. A chain without EIP-1153 would revert on
  *      the first entry rather than silently run unguarded, which is the correct failure.
  *
+ *      ## The bridge path
+ *
+ *      `bridge` runs the same order as `swap` and charges the same fee, but it has no
+ *      `OutSpec`, because the output lands on another chain and cannot be measured here.
+ *      What takes its place is `BridgeSpec`, which announces nothing more than where the
+ *      money is going: a destination number and the address that takes it there. The
+ *      target is checked against the last call in the route, so the announcement is a
+ *      claim this contract verifies rather than a label it copies into a log.
+ *
+ *      The router knows nothing about any particular bridge. A CCTP transfer is an
+ *      `approve` followed by a `depositForBurn`, both of them ordinary pinned calls, and
+ *      the adapter that builds them lives in TypeScript (`lib/router/cctp.ts`). Adding a
+ *      second bridge adds pins and a call builder, never a line in here.
+ *
  *      ## Not in v1
  *
- *      `bridge` is reserved and reverts (week 3, queue item `ROUTER-03`). There are no
- *      EIP-712 orders, no order book, no partial fills, no RFQ, no proxy, no custody, no
- *      fee tiers, no surplus capture (`FD1` keeps v1 at zero and asks only for the
- *      measurement), no Permit2 (v2), and no bridge filler of our own.
+ *      There are no EIP-712 orders, no order book, no partial fills, no RFQ, no proxy, no
+ *      custody, no fee tiers, no surplus capture (`FD1` keeps v1 at zero and asks only for
+ *      the measurement), no Permit2 (v2), and no bridge filler of our own. The router does
+ *      not wait for, prove, or settle the destination side of a bridge: it hands the input
+ *      to a reviewed bridge contract and the bridge's own attestation flow takes it from
+ *      there.
  */
 contract DeSpellRouter {
     // -- Units and limits ----------------------------------------------------
@@ -188,6 +204,22 @@ contract DeSpellRouter {
         uint32 surplusSharePpb;
     }
 
+    /// @notice Where a bridge route is sending the money. This is the bridge path's stand-in
+    ///         for `OutSpec`, and it deliberately asks for no output measurement: the output
+    ///         arrives on another chain, so nothing this contract can read would be the
+    ///         truth about it.
+    /// @dev `destinationDomainOrChainId` is whatever number the bridge itself uses to name a
+    ///      destination. CCTP calls it a domain (Base is 6, Arbitrum is 3); a canonical
+    ///      rollup bridge has no such number and uses the destination chain id. The router
+    ///      never interprets it, it only puts it in the log, which is the one place an
+    ///      indexer can learn where a route went without decoding a bridge's calldata.
+    ///      `bridgeTarget` is checked against the last call of the route, so it cannot
+    ///      disagree with what actually happened.
+    struct BridgeSpec {
+        uint256 destinationDomainOrChainId;
+        address bridgeTarget;
+    }
+
     /// @notice One entry of the allowlist.
     /// @dev `allowed` says whether this (address, selector) pair may be used at all.
     ///      `codeHash` is the expected `address.codehash`, and `bytes32(0)` turns the check
@@ -242,6 +274,21 @@ contract DeSpellRouter {
         uint256 fee,
         address referrer,
         uint256 surplus
+    );
+
+    /// @notice One completed bridge route. There is no `amountOut` and no `tokenOut`, because
+    ///         the output is on another chain by the time this log is written. `amountIn` is
+    ///         what arrived here, `fee` came out of it, and the return value of `bridge`
+    ///         says how much of the rest actually left the router, which is smaller than
+    ///         `amountIn - fee` whenever the bridge refunded part of it.
+    event Bridged(
+        address indexed user,
+        address indexed tokenIn,
+        uint256 amountIn,
+        uint256 fee,
+        address referrer,
+        uint256 destinationDomainOrChainId,
+        address indexed bridgeTarget
     );
 
     /// @notice The fee split, emitted at the moment it is paid, before any routing.
@@ -307,7 +354,7 @@ contract DeSpellRouter {
     error TransferFailed(address token, address to, uint256 amount);
     error TransferFromFailed(address token, address from, uint256 amount);
     error NativeTransferFailed(address to, uint256 amount);
-    error BridgeNotImplemented();
+    error BridgeTargetMismatch(address announced, address lastCall);
 
     // -- Construction --------------------------------------------------------
 
@@ -395,16 +442,73 @@ contract DeSpellRouter {
     }
 
     /**
-     * @notice Reserved for week 3 (`ROUTER-03`): a bridge call inside the same transaction,
-     *         so swap, bridge and deposit finish as one route.
-     * @dev It reverts today rather than being absent so that an integrator calling it gets a
-     *      named error instead of a fallback, and so that native sent to it cannot be
-     *      stranded. The shape is fixed: the bridge path takes a fee like `swap` does but
-     *      has no `OutSpec`, because its output lands on another chain and cannot be
-     *      measured here. Nothing else about it is decided yet.
+     * @notice Hand the input to a reviewed bridge inside the same transaction that takes the
+     *         DeSpell fee, so a bridge that reverts takes the fee back with it.
+     * @dev The order is `swap`'s order, minus the output measurement.
+     *
+     *      1. Refuse everything structurally wrong before touching a balance, including a
+     *         `BridgeSpec` whose target is not the route's last call.
+     *      2. Pull, and measure what arrived rather than trusting `pull.amount`.
+     *      3. Pay the fee out of the input token before any route step runs.
+     *      4. Run the route. The last step is the bridge call itself.
+     *      5. Sweep. After this the router holds none of the input token and no native,
+     *         whether the bridge took the whole amount or refunded part of it.
+     *
+     *      Step 5 is what makes a refunding bridge safe to route through: the refund lands
+     *      here and leaves again to `msg.sender` in the same transaction, so a bridge that
+     *      accepts less than it was offered costs the caller nothing but gas.
+     *
+     *      The fee rate is `swap`'s rate, clamped up to the same floor and zero on Ethereum
+     *      mainnet, because a bridge is a trade in the sense the rate table means (`FD9`).
+     * @param pull        What to take from the caller. Native requires `msg.value == amount`.
+     * @param calls       The route. Every call is checked against the pin allowlist, and the
+     *                    last one must be the bridge named in `destination`.
+     * @param fee         Requested rate and referrer split. The rate is clamped up.
+     * @param destination Where the money is going, for the log and for the target check.
+     * @return amountBridged How much of the input actually left this contract, measured as
+     *         the router's own balance change across `calls`. It is `pull.amount` minus the
+     *         fee when the bridge took everything, and less when the bridge refunded.
      */
-    function bridge(Pull calldata, Call[] calldata, FeeSpec calldata) external payable returns (uint256) {
-        revert BridgeNotImplemented();
+    function bridge(
+        Pull calldata pull,
+        Call[] calldata calls,
+        FeeSpec calldata fee,
+        BridgeSpec calldata destination
+    ) external payable nonReentrant returns (uint256 amountBridged) {
+        if (paused) revert RouterPaused();
+        if (fee.referrerSharePpb > MAX_REFERRER_PPB) revert ReferrerShareTooHigh(fee.referrerSharePpb);
+        if (pull.amount == 0) revert PullAmountZero();
+        if (calls.length == 0) revert EmptyRoute();
+        if (destination.bridgeTarget == address(0)) revert ZeroAddress();
+
+        address lastTarget = calls[calls.length - 1].target;
+        if (lastTarget != destination.bridgeTarget) {
+            revert BridgeTargetMismatch(destination.bridgeTarget, lastTarget);
+        }
+
+        uint256 pulled = _pull(pull);
+        (uint256 feeAmount, address paidReferrer) = _takeFee(
+            pull.token, pulled, effectiveSwapRatePpb(fee.ratePpb), fee.referrer, fee.referrerSharePpb
+        );
+
+        uint256 beforeCalls = _selfBalance(pull.token);
+        _execute(calls);
+        uint256 afterCalls = _selfBalance(pull.token);
+        amountBridged = beforeCalls > afterCalls ? beforeCalls - afterCalls : 0;
+
+        // The input token is its own output here, so the sweep is `swap`'s sweep with the
+        // input named twice and the caller as the recipient: everything left goes back.
+        _sweep(pull.token, pull.token, msg.sender);
+
+        emit Bridged(
+            msg.sender,
+            pull.token,
+            pulled,
+            feeAmount,
+            paidReferrer,
+            destination.destinationDomainOrChainId,
+            destination.bridgeTarget
+        );
     }
 
     // -- Views ---------------------------------------------------------------

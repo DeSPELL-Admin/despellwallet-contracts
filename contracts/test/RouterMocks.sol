@@ -223,6 +223,87 @@ contract MockFalseReturnERC20 {
     }
 }
 
+/**
+ * @notice A CCTP-shaped burner. The argument list is `TokenMessengerV2.depositForBurn`
+ *         verbatim, so the calldata `lib/router/cctp.ts` builds is the calldata this mock
+ *         decodes, and a change to either side shows up as a test failure rather than as a
+ *         surprise on chain.
+ * @dev `refundBps` is the knob the bridge tests turn. At 0 the mock keeps everything, which
+ *      is what a burn looks like from the router's side. Above 0 it hands part of the
+ *      amount straight back, which is what a bridge that accepts less than it was offered
+ *      looks like, and the router's sweep has to return that to the caller.
+ */
+contract MockTokenMessenger {
+    uint256 public refundBps;
+
+    uint256 public burned;
+    uint256 public calls;
+    uint32 public lastDestinationDomain;
+    bytes32 public lastMintRecipient;
+    address public lastBurnToken;
+    bytes32 public lastDestinationCaller;
+    uint256 public lastMaxFee;
+    uint32 public lastFinalityThreshold;
+
+    error MaxFeeAboveAmount();
+
+    function setRefundBps(uint256 bps) external {
+        refundBps = bps;
+    }
+
+    function depositForBurn(
+        uint256 amount,
+        uint32 destinationDomain,
+        bytes32 mintRecipient,
+        address burnToken,
+        bytes32 destinationCaller,
+        uint256 maxFee,
+        uint32 minFinalityThreshold
+    ) external {
+        if (maxFee > amount) revert MaxFeeAboveAmount();
+        MockERC20(burnToken).transferFrom(msg.sender, address(this), amount);
+
+        uint256 refund = (amount * refundBps) / 10_000;
+        if (refund != 0) MockERC20(burnToken).transfer(msg.sender, refund);
+
+        burned += amount - refund;
+        calls += 1;
+        lastDestinationDomain = destinationDomain;
+        lastMintRecipient = mintRecipient;
+        lastBurnToken = burnToken;
+        lastDestinationCaller = destinationCaller;
+        lastMaxFee = maxFee;
+        lastFinalityThreshold = minFinalityThreshold;
+    }
+}
+
+/// @notice A bridge that takes native instead of a token, so the bridge path's native pull
+///         has something to send to. `refundBps` behaves exactly as it does above.
+contract MockNativeBridge {
+    uint256 public refundBps;
+
+    uint256 public sent;
+    uint256 public lastDestinationChainId;
+    address public lastRecipient;
+
+    error NativeSendFailed();
+
+    function setRefundBps(uint256 bps) external {
+        refundBps = bps;
+    }
+
+    function bridgeNative(uint256 destinationChainId, address recipient) external payable {
+        uint256 refund = (msg.value * refundBps) / 10_000;
+        sent += msg.value - refund;
+        lastDestinationChainId = destinationChainId;
+        lastRecipient = recipient;
+        if (refund != 0) {
+            (bool ok,) = msg.sender.call{value: refund}("");
+            if (!ok) revert NativeSendFailed();
+        }
+    }
+}
+
 /// @notice A DEX that calls the router again from inside the route. The transient guard has
 ///         to stop it.
 contract MockReentrantDex {
