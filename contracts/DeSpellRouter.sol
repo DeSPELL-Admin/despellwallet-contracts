@@ -190,10 +190,13 @@ contract DeSpellRouter {
 
     /// @notice One entry of the allowlist.
     /// @dev `allowed` says whether this (address, selector) pair may be used at all.
-    ///      `codeHash` is the expected `address.codehash`; `bytes32(0)` turns the check off,
-    ///      which is what a proxy has to use, because a proxy's own runtime code is stable
-    ///      but says nothing about the implementation behind it and pinning it would be a
-    ///      guarantee we cannot make. `lib/router/pins.ts` flags those entries.
+    ///      `codeHash` is the expected `address.codehash`, and `bytes32(0)` turns the check
+    ///      off. A proxy is the case that needs the distinction: its own runtime code is
+    ///      stable, so pinning it works, but it says nothing about the implementation behind
+    ///      it, so passing that check is not the guarantee it looks like.
+    ///      `lib/router/pins.ts` sends the proxy's own hash (stricter, and free) and marks
+    ///      the entry `codeHashGuaranteed: false` so an operator reading the list is not
+    ///      misled. `bytes32(0)` stays available for a target whose code is expected to move.
     ///      `spender` is zero for a call-target pin. For an `approve` pin it is the pinned
     ///      spender itself, which is also the address the key was built from, so the two
     ///      roles cannot be confused for each other.
