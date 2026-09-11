@@ -1,0 +1,41 @@
+Vendored Forge Standard Library source. Not written by DeSpell.
+
+  Package : forge-std
+  Version : 1.16.2
+  Repo    : https://github.com/foundry-rs/forge-std
+  Commit  : 7fdf81f9ceb2f6ebbb8f9f1c6c5274d5bcc9a1f5 (2026-09-10)
+  Licence : MIT OR Apache-2.0. The MIT text is next to this file as LICENSE-MIT.
+            Every vendored file keeps its own SPDX header unchanged.
+
+Why the files are copied instead of installed
+---------------------------------------------
+`forge install` writes a git submodule, and this repository has no submodules.
+A submodule would make `pnpm install` and the local push gate depend on a second
+fetch that neither of them performs today. Copying the files keeps one checkout.
+
+Why only these files
+--------------------
+`forge-std/Test.sol` pulls in console.sol, safeconsole.sol (409 KB), StdChains,
+StdCheats, StdJson, StdToml, StdStorage and StdStyle. None of those are used by
+contracts/test/DeSpellRouter.t.sol, and `src = "contracts"` in foundry.toml makes
+forge compile every .sol file under contracts/, so an unused file is not free.
+The router test therefore builds its own base contract out of the three pieces it
+does use, and this directory holds exactly the import closure of those three:
+
+  StdAssertions.sol  assertEq / assertTrue / assertGe ...   imports Vm.sol
+  StdInvariant.sol   targetContract / targetSelector        no imports
+  StdUtils.sol       bound()                                imports Vm.sol,
+                                                            StdConstants.sol
+  StdConstants.sol   (pulled in by StdUtils)                imports Vm.sol,
+                                                            interfaces/IMulticall3.sol
+  StdError.sol       stdError.arithmeticError               no imports
+  StdMath.sol        stdMath.delta                          no imports
+  Vm.sol             the cheatcode interface                no imports
+  interfaces/IMulticall3.sol                                no imports
+
+Updating
+--------
+Copy the files again from the same upstream paths at the new tag, update the
+version and commit above, then run `forge test` and `node scripts/build-router.mjs`.
+Do not edit vendored files in place. A local change would be silently lost on the
+next copy and would make the upstream commit hash above a lie.
