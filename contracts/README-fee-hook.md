@@ -3,8 +3,20 @@
 Kernel v3.3(`accountId` = `kernel.advanced.v0.3.3`) 소스에서 직접 확인한 사실과
 2026-09-09·2026-09-10 파운더 확정 사항만 적는다. TypeScript 쪽(`lib/account/modules.ts`,
 `lib/account/fee-hook.ts`, `features/account/passkey-account.ts`)이 인코더를 맞출 때 이 문서가
-기준이다. 문서 계약상 이 파일은 임시 인계용이며, 병합되면 내용은
-`docs/reference/ENGINEERING.md` 6장으로 옮기고 이 파일은 지운다.
+기준이다.
+
+**문서 계약(2026-09-13 개정): 이 파일은 지우지 않는다.** 처음에는 임시 인계용이었고 병합되면
+내용을 `docs/reference/ENGINEERING.md` 6장으로 옮긴 뒤 지우기로 했다. 이전은 끝났지만 지우면
+여섯 곳이 깨진다. ① ENGINEERING 6장이 이 파일을 권위로 명시 인용한다(v3 재배포 절차, 11절
+가스표, 2절, 8절). ② 코드 넷이 같은 자리를 가리킨다(`contracts/DeSpellRouter.sol`,
+`contracts/DeSpellFeeHook.sol`, `lib/account/modules.ts`, `lib/account/fee-hook.ts`).
+③ 수동 E2E 항목 144(`docs/README.md` 8절)가 대조하라고 지시하는
+`event FeeChecked(address,address,uint256,uint256,uint256)` 시그니처가 이 파일에만 있다.
+④ v3 가스 실측표 일곱 행, ⑤ 빌드 툴체인(`build-fee-hook.mjs`·`metadataHash`·solc 설정)과
+체인별 배포·재배포 절차, ⑥ 수취인 차단 런북과 `setRouterTrusted` 관리 키 이전 계획도 이 파일
+단독이다. **그래서 단일 원천을 이렇게 갈랐다: 산식·요율·정책 변경 순서·수취인 영구성은
+ENGINEERING 6장, ABI·배포·빌드·런북·가스 실측은 이 파일이다.** 한쪽을 고치면 다른 쪽의
+인용을 같이 본다.
 
 ## 0. v2가 v1과 다른 다섯 가지
 
