@@ -53,6 +53,25 @@ pragma solidity 0.8.28;
  *      7. Ownership moves in two steps (`transferOwnership` then `acceptOwnership`), so a
  *         mistyped address cannot take the role away from everyone.
  *
+ *      The 2026-09-13 re-review of that work found three more, and they are in here as well.
+ *      `VERSION` stays `v1.1` because nothing was deployed between the two dates: there is no
+ *      v1.1 address on any chain for this code to be confused with, so a new version string
+ *      would name a deployment that never existed.
+ *
+ *      8. A pin authorises an address only while that address has code. `codeHash ==
+ *         bytes32(0)` turns off the check that the code is the code that was reviewed, which
+ *         is all a proxy's own hash could ever have said; it was never meant to turn off the
+ *         check that there is code at all. Without it a pin on an address with no code let
+ *         `bridge` "succeed" while moving nothing, and the caller lost exactly the fee
+ *         (`PinTargetHasNoCode`).
+ *      9. A pin that declares an argument word is a bridge pin, and only `bridge` may run
+ *         it. `swap` and `deposit` have no `BridgeSpec`, so running a bridge pin through them
+ *         dropped the recipient and the destination binding entirely (`PinIsBridgeOnly`).
+ *     10. A bridge pin may only be the last call of the route. `bridge` reads the recipient
+ *         and the destination out of the last call, so an earlier call to a bridge pin left
+ *         with the money unchecked while the `Bridged` log still described the whole amount
+ *         as having gone to the announced recipient (`BridgePinNotLast`).
+ *
  *      ## The security claim, stated so it can be checked
  *
  *      1. **The router holds nothing between transactions.** Every entry point ends by
@@ -87,6 +106,15 @@ pragma solidity 0.8.28;
  *         charges nothing, so it may only run pins whose `allowedForDeposit` bit is set.
  *         A DEX pinned for `swap` is not reachable through `deposit` unless the owner said
  *         so in that pin, one selector at a time.
+ *      7. **Money leaves this chain only through the last call of `bridge`.** A pin that
+ *         declares which calldata word holds the far-side recipient or the destination number
+ *         is a bridge pin, and a bridge pin is refused by `swap` and `deposit` outright and by
+ *         `bridge` anywhere but the last call. So every route step that can send funds to
+ *         another chain is a step whose recipient and destination were compared with what
+ *         `BridgeSpec` announced, which is what makes the `Bridged` log a verified statement
+ *         about the whole route rather than about one call of it.
+ *      8. **A pin never points at an address without code.** The code hash check is optional
+ *         for a proxy; the existence of code is not optional for anything.
  *
  *      Together those bound the worst case of any single bug to the funds inside that one
  *      transaction, which are the funds the caller chose to put in.
@@ -222,6 +250,17 @@ contract DeSpellRouter {
     bytes32 internal constant APPROVAL_LOG_SLOT = keccak256("despell.router.v1.approvalLog");
 
     // -- Call shapes ---------------------------------------------------------
+
+    /// @notice Which entry point this route came in through.
+    /// @dev The three doors do not accept the same pins, so every check that depends on the
+    ///      door needs to know which one it was rather than only whether it was the fee-free
+    ///      one. `Deposit` additionally requires a pin's `allowedForDeposit` bit, and
+    ///      `Bridge` is the only door a bridge pin may be run through. See `_checkPin`.
+    enum Entry {
+        Swap,
+        Deposit,
+        Bridge
+    }
 
     /// @notice What the router takes from the caller. `token == address(0)` means native,
     ///         and then `msg.value` must equal `amount` exactly.
@@ -448,6 +487,8 @@ contract DeSpellRouter {
     error ApprovalResetFailed(address token, address spender);
     error TargetNotPinned(address target, bytes4 selector);
     error PinNotAllowedForDeposit(address target, bytes4 selector);
+    error PinTargetHasNoCode(address target, bytes4 selector);
+    error PinIsBridgeOnly(address target, bytes4 selector);
     error PinSelectorForbidden(bytes4 selector);
     error PinArgumentWordsForbidden(address target, bytes4 selector);
     error ArgumentWordOutOfRange(uint8 word);
@@ -462,6 +503,7 @@ contract DeSpellRouter {
     error TransferFromFailed(address token, address from, uint256 amount);
     error NativeTransferFailed(address to, uint256 amount);
     error BridgeTargetMismatch(address announced, address lastCall);
+    error BridgePinNotLast(uint256 index, address target, bytes4 selector);
     error BridgeArgumentMissing(uint256 needed, uint256 length);
     error BridgeRecipientMismatch(address announced, uint256 inCallData);
     error BridgeRecipientUnverifiable(address target, bytes4 selector);
@@ -532,7 +574,7 @@ contract DeSpellRouter {
         returns (uint256 amountOut)
     {
         amountOut = _route(
-            pull, calls, effectiveSwapRatePpb(fee.ratePpb), fee.referrer, fee.referrerSharePpb, out, false
+            pull, calls, effectiveSwapRatePpb(fee.ratePpb), fee.referrer, fee.referrerSharePpb, out, Entry.Swap
         );
     }
 
@@ -555,7 +597,7 @@ contract DeSpellRouter {
         nonReentrant
         returns (uint256 amountOut)
     {
-        amountOut = _route(pull, calls, 0, address(0), 0, out, true);
+        amountOut = _route(pull, calls, 0, address(0), 0, out, Entry.Deposit);
     }
 
     /**
@@ -619,7 +661,7 @@ contract DeSpellRouter {
 
         {
             uint256 beforeCalls = _selfBalance(pull.token);
-            _execute(calls, false);
+            _execute(calls, Entry.Bridge);
             uint256 afterCalls = _selfBalance(pull.token);
             amountBridged = beforeCalls > afterCalls ? beforeCalls - afterCalls : 0;
         }
@@ -842,9 +884,9 @@ contract DeSpellRouter {
      *      5. Put every allowance the route granted back to 0.
      *      6. Enforce the minimum the user was shown.
      *      7. Sweep everything out.
-     * @param depositEntry True when the caller came in through `deposit`, the entry point
-     *        that charges nothing. Every pin the route uses then has to carry the deposit
-     *        bit as well.
+     * @param entry Which door the caller came in through. `Entry.Deposit` charges nothing,
+     *        so every pin the route uses then has to carry the deposit bit as well, and
+     *        neither of the two doors this function serves may run a bridge pin.
      */
     function _route(
         Pull calldata pull,
@@ -853,7 +895,7 @@ contract DeSpellRouter {
         address referrer,
         uint32 referrerSharePpb,
         OutSpec calldata out,
-        bool depositEntry
+        Entry entry
     ) private returns (uint256 amountOut) {
         if (paused) revert RouterPaused();
         if (out.recipient == address(0)) revert ZeroAddress();
@@ -871,7 +913,7 @@ contract DeSpellRouter {
             _takeFee(pull.token, pulled, ratePpb, referrer, referrerSharePpb);
 
         uint256 outBefore = _selfBalance(out.token);
-        _execute(calls, depositEntry);
+        _execute(calls, entry);
         amountOut = _selfBalance(out.token) - outBefore;
 
         _resetApprovals();
@@ -926,8 +968,18 @@ contract DeSpellRouter {
         emit FeePaid(token, feeAmount, recipient, recipientAmount, paidReferrer, referrerAmount);
     }
 
-    /// @dev Runs the route. Every step is checked before it is made, never after.
-    function _execute(Call[] calldata calls, bool depositEntry) private {
+    /**
+     * @dev Runs the route. Every step is checked before it is made, never after.
+     *
+     *      The position check is here rather than in `_checkPin` because this is the only
+     *      frame that knows where in the route a call sits. A bridge pin is the one pin whose
+     *      position matters: `bridge` reads the far-side recipient and the destination number
+     *      out of the last call's calldata, so a bridge pin anywhere else would be a transfer
+     *      out of this chain that nothing compared against the announcement, while the
+     *      `Bridged` log still described the whole amount as having gone where the last call
+     *      said. Refusing that shape is what makes the log's claim true rather than probable.
+     */
+    function _execute(Call[] calldata calls, Entry entry) private {
         uint256 length = calls.length;
         for (uint256 index = 0; index < length; ++index) {
             Call calldata item = calls[index];
@@ -937,10 +989,13 @@ contract DeSpellRouter {
             bytes4 selector = bytes4(item.data[0:4]);
             if (selector == SELECTOR_APPROVE) {
                 if (item.value != 0) revert ApproveValueForbidden(index);
-                address spender = _checkApprove(index, item.target, item.data, depositEntry);
+                address spender = _checkApprove(index, item.target, item.data, entry);
                 _recordApproval(item.target, spender);
             } else {
-                _checkPin(item.target, selector, depositEntry);
+                bool bridgePin = _checkPin(item.target, selector, entry);
+                if (bridgePin && index + 1 != length) {
+                    revert BridgePinNotLast(index, item.target, selector);
+                }
             }
 
             (bool ok, bytes memory returnData) = item.target.call{value: item.value}(item.data);
@@ -970,7 +1025,7 @@ contract DeSpellRouter {
      *      bytes fails closed. That is the same rule hook v3 applies to the same selector.
      * @return spender The pinned spender this approval points at.
      */
-    function _checkApprove(uint256 index, address target, bytes calldata data, bool depositEntry)
+    function _checkApprove(uint256 index, address target, bytes calldata data, Entry entry)
         private
         view
         returns (address spender)
@@ -981,16 +1036,45 @@ contract DeSpellRouter {
         if (uint256(bytes32(data[36:68])) == type(uint256).max) revert UnboundedApprove(index);
         if (target.code.length == 0) revert ApproveTargetHasNoCode(index, target);
         spender = address(uint160(word));
-        _checkPin(spender, SELECTOR_APPROVE, depositEntry);
+        _checkPin(spender, SELECTOR_APPROVE, entry);
     }
 
-    /// @dev Allowlist check: the pair exists, the fee-free door was opened for it if that is
-    ///      the door being used, the role matches, and the code is the code that was reviewed
-    ///      unless the pin says the target is a proxy.
-    function _checkPin(address target, bytes4 selector, bool depositEntry) private view {
+    /**
+     * @dev Allowlist check: the pair exists, the address has code, the fee-free door was
+     *      opened for it if that is the door being used, a bridge pin is only used through
+     *      `bridge`, the role matches, and the code is the code that was reviewed unless the
+     *      pin says the target is a proxy.
+     *
+     *      **Code has to be there.** `codeHash == bytes32(0)` turns off the check that the
+     *      code is the code that was reviewed, which is the only thing a proxy's own hash
+     *      could ever have told us. It was never meant to turn off the check that there is
+     *      code at all. Without this line a pin on an address with no code made `bridge`
+     *      "succeed" while moving nothing: the bridge path has no output minimum that could
+     *      have noticed, so the caller paid the fee for a transaction that did nothing. A
+     *      proxy that is later self-destructed lands in the same place.
+     *
+     *      **A pin that declares an argument word is a bridge pin.** The descriptor exists so
+     *      `bridge` can read the far-side recipient and the destination number back out of
+     *      the call's own calldata, and `swap` and `deposit` have no `BridgeSpec` to compare
+     *      them with. Running such a pin through those doors therefore dropped the binding
+     *      entirely, which is a route that sends the input to another chain with nothing
+     *      checking where. The rule is a property of the pin rather than of the calldata, so
+     *      it cannot be encoded around.
+     * @return bridgePin Whether this pin declares an argument word, which its caller needs in
+     *         order to refuse it anywhere but the last call of the route.
+     */
+    function _checkPin(address target, bytes4 selector, Entry entry) private view returns (bool bridgePin) {
         Pin storage pin = pins[pinKey(target, selector)];
         if (!pin.allowed) revert TargetNotPinned(target, selector);
-        if (depositEntry && !pin.allowedForDeposit) revert PinNotAllowedForDeposit(target, selector);
+        if (target.code.length == 0) revert PinTargetHasNoCode(target, selector);
+
+        // The bridge-only rule comes before the deposit bit because it is a property of the
+        // pin rather than a permission on a door: a bridge pin is refused here even when the
+        // owner also set `allowedForDeposit`, so opening that bit can never open this door.
+        bridgePin = pin.recipientWord != NO_ARGUMENT_WORD || pin.domainWord != NO_ARGUMENT_WORD;
+        if (bridgePin && entry != Entry.Bridge) revert PinIsBridgeOnly(target, selector);
+
+        if (entry == Entry.Deposit && !pin.allowedForDeposit) revert PinNotAllowedForDeposit(target, selector);
 
         if (selector == SELECTOR_APPROVE) {
             if (pin.spender != target) revert PinRoleMismatch(target, selector, pin.spender);
@@ -1015,6 +1099,10 @@ contract DeSpellRouter {
      *      assembler chose. A recipient word compares against the address left-padded into a
      *      32 byte word, which is how both `bytes32` and `address` arguments are encoded, so
      *      an encoding with anything in the upper 12 bytes fails closed.
+     *
+     *      This function only ever sees the last call, and what makes that enough for the
+     *      whole route is `_execute`: a bridge pin used anywhere but the last call reverts
+     *      `BridgePinNotLast`, so there is no earlier bridge call for this one to miss.
      *
      *      A bridge whose pin declares no recipient word must be called with
      *      `recipient == address(0)`. Announcing a recipient this contract cannot check

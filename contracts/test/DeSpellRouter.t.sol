@@ -48,16 +48,37 @@ abstract contract RouterTestBase is StdAssertions, StdInvariant, StdUtils {
     /// @dev PUSH aware linear sweep for DELEGATECALL (0xf4) and CALLCODE (0xf2). Skipping the
     ///      immediate data of PUSH1..PUSH32 is what stops a constant that happens to contain
     ///      0xf4 from being read as an opcode. `scripts/build-router.mjs` runs the same sweep
-    ///      over the compiled artifact.
+    ///      over the compiled artifact and stops at the same place.
+    ///
+    ///      The sweep stops before the CBOR metadata trailer, because that region is data and
+    ///      not code. Reading it as opcodes made this assertion a lottery that every source
+    ///      edit re-rolled: the ipfs hash changes with the source, and on 2026-09-13 one of
+    ///      its bytes landed on an offset the sweep read as DELEGATECALL.
     function _assertNoDelegateCall(bytes memory code) internal pure {
+        uint256 end = _metadataStart(code);
         uint256 index = 0;
-        while (index < code.length) {
+        while (index < end) {
             uint8 op = uint8(code[index]);
             assertTrue(op != 0xf4, "DELEGATECALL found in runtime code");
             assertTrue(op != 0xf2, "CALLCODE found in runtime code");
             if (op >= 0x60 && op <= 0x7f) index += uint256(op) - 0x5f + 1;
             else index += 1;
         }
+    }
+
+    /// @dev Where solc's CBOR metadata trailer starts. The last two bytes hold its length, and
+    ///      a recognised trailer opens with a CBOR map marker. Anything this cannot recognise
+    ///      is swept in full rather than trusted, so a missing trailer never creates a region
+    ///      nobody looked at.
+    function _metadataStart(bytes memory code) internal pure returns (uint256) {
+        if (code.length < 3) return code.length;
+        uint256 declared =
+            (uint256(uint8(code[code.length - 2])) << 8) | uint256(uint8(code[code.length - 1]));
+        if (declared + 2 >= code.length) return code.length;
+        uint256 start = code.length - 2 - declared;
+        uint8 marker = uint8(code[start]);
+        if (marker != 0xa2 && marker != 0xa3) return code.length;
+        return start;
     }
 
     /// @dev `allowance` read through a staticcall, so a target that is not a token answers 0
@@ -286,7 +307,17 @@ abstract contract RouterFixture is RouterTestBase {
             value: 0,
             data: abi.encodeWithSelector(APPROVE_SELECTOR, address(messenger), amount)
         });
-        calls[1] = DeSpellRouter.Call({
+        calls[1] = _burnCall(amount, domain, mintRecipient);
+    }
+
+    /// @dev One `depositForBurn` call on its own. A route that carries two of them is the shape
+    ///      the 2026-09-13 re-review used to show that only the last one was ever checked.
+    function _burnCall(uint256 amount, uint32 domain, address mintRecipient)
+        internal
+        view
+        returns (DeSpellRouter.Call memory)
+    {
+        return DeSpellRouter.Call({
             target: address(messenger),
             value: 0,
             data: abi.encodeCall(
@@ -301,6 +332,17 @@ abstract contract RouterFixture is RouterTestBase {
                     2000
                 )
             )
+        });
+    }
+
+    /// @dev A pinned call that changes nothing, used as filler so a fuzzed route can be any
+    ///      length. `deposit()` with no value moves no balance, and the pin declares no
+    ///      argument word, so it is not a bridge pin.
+    function _fillerCall() internal view returns (DeSpellRouter.Call memory) {
+        return DeSpellRouter.Call({
+            target: address(weth),
+            value: 0,
+            data: abi.encodeWithSelector(MockWeth.deposit.selector)
         });
     }
 
@@ -1075,6 +1117,93 @@ contract DeSpellRouterTest is RouterFixture {
     }
 
     // -- the output guarantee ------------------------------------------------
+
+    // -- bridge pins belong to one door -------------------------------------
+
+    /**
+     * @notice A pin that declares an argument word is a bridge pin, and `swap` refuses it.
+     * @dev 2026-09-13 re-review finding H3. `swap` has no `BridgeSpec`, so it never compares a
+     *      far-side recipient with anything: before this rule the same messenger pin reached
+     *      through `swap` sent the whole input to whatever mint recipient the calldata named
+     *      and returned successfully, because a bridge produces no output this contract can
+     *      measure and so `minAmount = 0` looks like an ordinary route. No `Bridged` log is
+     *      emitted on that path either, so off chain accounting could not see it happen.
+     */
+    function test_swap_bridgePinIsRefusedOnTheSwapDoor() public {
+        uint256 amount = 1_000e18;
+        tokenIn.mint(USER, amount);
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amount);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.PinIsBridgeOnly.selector,
+                address(messenger),
+                MockTokenMessenger.depositForBurn.selector
+            )
+        );
+        router.swap(
+            _pull(address(tokenIn), amount),
+            _approveAndBurnTo(amount, DESTINATION_DOMAIN, USER),
+            _fee(0, address(0), 0),
+            _out(address(tokenOut), 0)
+        );
+        vm.stopPrank();
+
+        assertEq(messenger.calls(), 0, "the bridge ran through the swap door");
+        assertEq(tokenIn.balanceOf(FEE_RECIPIENT), 0, "a refused route paid a fee");
+    }
+
+    /**
+     * @notice `deposit` refuses a bridge pin too, and opening the deposit bit does not help.
+     * @dev The second half is the point. `allowedForDeposit` is a permission on a door, while
+     *      being a bridge pin is a property of the pin, so the owner cannot hand the fee-free
+     *      door a way out of this rule by setting a bit. The error stays `PinIsBridgeOnly`
+     *      rather than becoming `PinNotAllowedForDeposit`.
+     */
+    function test_deposit_bridgePinIsRefusedEvenWithTheDepositBitOpen() public {
+        uint256 amount = 1_000e18;
+        tokenIn.mint(USER, amount);
+
+        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
+        calls[0] = _burnCall(amount, DESTINATION_DOMAIN, USER);
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amount * 2);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.PinIsBridgeOnly.selector,
+                address(messenger),
+                MockTokenMessenger.depositForBurn.selector
+            )
+        );
+        router.deposit(_pull(address(tokenIn), amount), calls, _out(address(tokenOut), 0));
+        vm.stopPrank();
+
+        vm.prank(OWNER);
+        router.setPin(
+            address(messenger),
+            MockTokenMessenger.depositForBurn.selector,
+            true,
+            true,
+            CCTP_RECIPIENT_WORD,
+            CCTP_DOMAIN_WORD,
+            address(messenger).codehash,
+            address(0)
+        );
+
+        vm.prank(USER);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.PinIsBridgeOnly.selector,
+                address(messenger),
+                MockTokenMessenger.depositForBurn.selector
+            )
+        );
+        router.deposit(_pull(address(tokenIn), amount), calls, _out(address(tokenOut), 0));
+
+        assertEq(messenger.calls(), 0, "the bridge ran through the fee-free door");
+    }
 
     function test_swap_belowMinimumReverts() public {
         uint256 amount = 1_000e18;
@@ -2175,6 +2304,93 @@ contract DeSpellRouterBridgeTest is RouterFixture {
         vm.stopPrank();
     }
 
+    /**
+     * @notice A pin whose code hash check is off still requires the target to have code.
+     * @dev 2026-09-13 re-review finding L5, and the one open finding that touched money. A pin
+     *      with `codeHash == bytes32(0)` exists for proxies, whose own hash says nothing about
+     *      the implementation behind them. It was never meant to mean "any address". Before
+     *      this rule a bridge route onto an address with no code **succeeded**: the call to an
+     *      address with no code does nothing and returns success, the bridge path has no output
+     *      minimum that could notice, and the caller lost exactly the fee for a transaction
+     *      that moved nothing. `swap` was saved from the same shape only by `minAmount`.
+     */
+    function test_bridge_pinOnATargetWithoutCodeReverts() public {
+        address eoa = address(0xE0A);
+        bytes4 selector = MockTokenMessenger.depositForBurn.selector;
+        assertEq(eoa.code.length, 0, "the target of this test is supposed to have no code");
+
+        vm.prank(OWNER);
+        router.setPin(eoa, selector, true, false, NO_WORD, NO_WORD, bytes32(0), address(0));
+
+        uint256 amount = 1_000e18;
+        tokenIn.mint(USER, amount);
+        uint256 userBefore = tokenIn.balanceOf(USER);
+
+        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
+        calls[0] = DeSpellRouter.Call({target: eoa, value: 0, data: abi.encodeWithSelector(selector)});
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amount);
+        vm.expectRevert(abi.encodeWithSelector(DeSpellRouter.PinTargetHasNoCode.selector, eoa, selector));
+        router.bridge(
+            _pull(address(tokenIn), amount),
+            calls,
+            _fee(0, address(0), 0),
+            _bridgeSpec(DESTINATION_DOMAIN, eoa, address(0))
+        );
+        vm.stopPrank();
+
+        assertEq(tokenIn.balanceOf(FEE_RECIPIENT), 0, "the caller paid a fee for a route that did nothing");
+        assertEq(tokenIn.balanceOf(USER), userBefore, "the caller lost part of the input");
+    }
+
+    /**
+     * @notice A bridge pin used before the last call of the route is refused.
+     * @dev 2026-09-13 re-review finding H4. `bridge` checks the recipient and the destination
+     *      number of the **last** call, while `Bridged.amountBridged` is the router's whole
+     *      balance change across the route. Two burns therefore let the log say the full amount
+     *      went to the announced recipient while all but one unit went somewhere nobody
+     *      checked. The route below is that shape exactly, and none of the router's balance
+     *      invariants could have caught it: every token still leaves the contract.
+     */
+    function test_bridge_bridgePinBeforeTheLastCallReverts() public {
+        uint256 amount = 1_000e18;
+        uint256 routed = amount - _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        tokenIn.mint(USER, amount);
+
+        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](3);
+        calls[0] = DeSpellRouter.Call({
+            target: address(tokenIn),
+            value: 0,
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(messenger), routed)
+        });
+        // Everything but one unit, to an address the announcement never mentions.
+        calls[1] = _burnCall(routed - 1, DESTINATION_DOMAIN, USER);
+        // The announced burn, which is the only one the old code looked at.
+        calls[2] = _burnCall(1, DESTINATION_DOMAIN, RECIPIENT);
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amount);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgePinNotLast.selector,
+                uint256(1),
+                address(messenger),
+                MockTokenMessenger.depositForBurn.selector
+            )
+        );
+        router.bridge(
+            _pull(address(tokenIn), amount),
+            calls,
+            _fee(0, address(0), 0),
+            _bridgeTo(address(messenger), RECIPIENT)
+        );
+        vm.stopPrank();
+
+        assertEq(messenger.calls(), 0, "a burn ran before the checked one");
+        assertEq(tokenIn.balanceOf(FEE_RECIPIENT), 0, "a refused route paid a fee");
+    }
+
     function test_bridge_emptyRouteReverts() public {
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](0);
         vm.prank(USER);
@@ -2425,6 +2641,57 @@ contract DeSpellRouterBridgeTest is RouterFixture {
         vm.stopPrank();
     }
 
+    /**
+     * @notice Wherever an unannounced bridge call sits in the route, the route is refused, and
+     *         the error names the position it sat in.
+     * @dev The fuzzed part is the position, because that is what finding H4 turned on: the last
+     *      call was checked and every earlier one was not. The filler calls are a pinned no-op
+     *      whose pin declares no argument word, so the only thing that varies between runs is
+     *      where the second bridge call sits.
+     */
+    function testFuzz_bridgePinBeforeTheLastCallAlwaysReverts(uint8 lengthSeed, uint8 positionSeed)
+        public
+    {
+        uint256 length = bound(lengthSeed, 3, 8);
+        uint256 position = bound(positionSeed, 1, length - 2);
+
+        uint256 amount = 1_000e18;
+        uint256 routed = amount - _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        tokenIn.mint(USER, amount);
+
+        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](length);
+        calls[0] = DeSpellRouter.Call({
+            target: address(tokenIn),
+            value: 0,
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(messenger), routed)
+        });
+        for (uint256 index = 1; index < length - 1; ++index) {
+            calls[index] = _fillerCall();
+        }
+        calls[position] = _burnCall(routed - 1, DESTINATION_DOMAIN, USER);
+        calls[length - 1] = _burnCall(1, DESTINATION_DOMAIN, RECIPIENT);
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amount);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgePinNotLast.selector,
+                position,
+                address(messenger),
+                MockTokenMessenger.depositForBurn.selector
+            )
+        );
+        router.bridge(
+            _pull(address(tokenIn), amount),
+            calls,
+            _fee(0, address(0), 0),
+            _bridgeTo(address(messenger), RECIPIENT)
+        );
+        vm.stopPrank();
+
+        assertEq(messenger.calls(), 0, "a burn ran before the checked one");
+    }
+
     function testFuzz_unpinnedTargetAlwaysReverts(address target, bytes4 selector) public {
         vm.assume(target != address(dex) && target != address(vault) && target != address(weth));
         vm.assume(target != address(messenger) && target != address(nativeBridge));
@@ -2513,6 +2780,11 @@ contract RouterHandler is StdUtils {
     /// @notice Counts routes that were accepted with `out.recipient` set to the router or to
     ///         zero. Both are refused, so this has to stay 0 forever.
     uint256 public illegalRecipientAccepted;
+
+    /// @notice Counts routes that ran a bridge pin somewhere the contract must refuse it: on
+    ///         the `swap` door, and on the `bridge` door before the last call. Both are the
+    ///         2026-09-13 re-review's findings H3 and H4, so this has to stay 0 forever.
+    uint256 public bridgePinAccepted;
 
     /// @notice The last fuzzed token a successful route approved, so the allowance invariant
     ///         can look at it as well as at the three tokens it knows by name.
@@ -2945,6 +3217,75 @@ contract RouterHandler is StdUtils {
         }
     }
 
+    /**
+     * @notice Tries to run the bridge pin where it does not belong: through `swap`, which has
+     *         no `BridgeSpec` to compare anything with, and through `bridge` as an unannounced
+     *         call before the last one.
+     * @dev Both shapes succeeded before the 2026-09-13 re-review, and neither shows up in the
+     *      balance invariants, because the money does leave the router in both: it just leaves
+     *      for a destination nothing checked. So the detector has to be a counter on the
+     *      success branch rather than an assertion about a balance.
+     */
+    function handleBridgePinOutsideItsPlace(uint96 amountSeed, bool throughSwap) external {
+        uint256 amount = bound(amountSeed, 4, 1e24);
+        uint256 amountToRoute = amount - router.quoteSwapFee(amount, 0);
+
+        tokenIn.mint(address(this), amount);
+        tokenIn.approve(address(router), amount);
+
+        if (throughSwap) {
+            DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](2);
+            calls[0] = DeSpellRouter.Call({
+                target: address(tokenIn),
+                value: 0,
+                data: abi.encodeWithSelector(APPROVE_SELECTOR, address(messenger), amountToRoute)
+            });
+            calls[1] = _burnCall(amountToRoute, recipient);
+
+            try router.swap(
+                DeSpellRouter.Pull({token: address(tokenIn), amount: amount}),
+                calls,
+                DeSpellRouter.FeeSpec({ratePpb: 0, referrer: address(0), referrerSharePpb: 0}),
+                DeSpellRouter.OutSpec({
+                    token: address(tokenOut),
+                    recipient: recipient,
+                    minAmount: 0,
+                    baselineAmount: 0,
+                    surplusSharePpb: 0
+                })
+            ) {
+                bridgePinAccepted += 1;
+            } catch {
+                rejected += 1;
+            }
+            return;
+        }
+
+        DeSpellRouter.Call[] memory bridgeCalls = new DeSpellRouter.Call[](3);
+        bridgeCalls[0] = DeSpellRouter.Call({
+            target: address(tokenIn),
+            value: 0,
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(messenger), amountToRoute)
+        });
+        bridgeCalls[1] = _burnCall(amountToRoute - 1, address(this));
+        bridgeCalls[2] = _burnCall(1, recipient);
+
+        try router.bridge(
+            DeSpellRouter.Pull({token: address(tokenIn), amount: amount}),
+            bridgeCalls,
+            DeSpellRouter.FeeSpec({ratePpb: 0, referrer: address(0), referrerSharePpb: 0}),
+            DeSpellRouter.BridgeSpec({
+                destinationDomainOrChainId: DESTINATION_DOMAIN,
+                bridgeTarget: address(messenger),
+                recipient: recipient
+            })
+        ) {
+            bridgePinAccepted += 1;
+        } catch {
+            rejected += 1;
+        }
+    }
+
     /// @notice Random unreviewed calldata, to keep proving that the allowlist is the only way
     ///         in. A pinned pair that happens to take no arguments can genuinely succeed, so
     ///         the success branch books the fee like any other route.
@@ -3016,6 +3357,30 @@ contract RouterHandler is StdUtils {
     }
 
     // -- internals -----------------------------------------------------------
+
+    /// @dev One `depositForBurn` call, the shape `lib/router/cctp.ts` builds.
+    function _burnCall(uint256 amount, address mintRecipient)
+        private
+        view
+        returns (DeSpellRouter.Call memory)
+    {
+        return DeSpellRouter.Call({
+            target: address(messenger),
+            value: 0,
+            data: abi.encodeCall(
+                MockTokenMessenger.depositForBurn,
+                (
+                    amount,
+                    DESTINATION_DOMAIN,
+                    bytes32(uint256(uint160(mintRecipient))),
+                    address(tokenIn),
+                    bytes32(0),
+                    0,
+                    2000
+                )
+            )
+        });
+    }
 
     /// @dev The ordinary DEX route: approve the exact amount, then swap it.
     function _swapCalls(uint256 amountToRoute) private view returns (DeSpellRouter.Call[] memory calls) {
@@ -3146,6 +3511,15 @@ contract DeSpellRouterInvariantTest is RouterFixture {
             handler.feesPaid(),
             "fee split lost or made money"
         );
+    }
+
+    /// @notice Security claim 7: "Money leaves this chain only through the last call of
+    ///         `bridge`." A bridge pin is refused on the other two doors outright, and on the
+    ///         bridge door anywhere but the last call, so no route can send funds off this
+    ///         chain without the recipient and the destination having been compared with the
+    ///         announcement the `Bridged` log then carries.
+    function invariant_noBridgePinRunsOutsideTheLastCallOfBridge() public view {
+        assertEq(handler.bridgePinAccepted(), 0, "a bridge pin ran where it must be refused");
     }
 
     /// @notice Audit finding on v1, item 5: "`out.recipient` cannot be this contract." Zero is
