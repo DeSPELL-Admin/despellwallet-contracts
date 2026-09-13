@@ -25,6 +25,34 @@ pragma solidity 0.8.28;
  *      check entirely, because the fee was already taken in here. See
  *      `contracts/README-fee-hook.md` section 0.1 and founder decision `FD6`.
  *
+ *      ## What changed in v1.1
+ *
+ *      v1.1 is the first version anyone outside DeSpell is meant to touch. It closes the
+ *      seven findings the 2026-09-11 audit raised against v1 (`B1` in that report), and
+ *      because the CREATE2 salt carries `VERSION`, it is a new address deployed beside the
+ *      old one rather than an upgrade of it. Nothing migrates: the router holds no balance
+ *      and no user allowance points at it. The one operational step per chain is calling
+ *      the fee hook's `setRouterTrusted(newRouter, true)` again, because that list lives in
+ *      the hook's storage and storage is per chain.
+ *
+ *      1. `deposit` is no longer a fee-free door onto the whole allowlist. A pin now
+ *         carries `allowedForDeposit`, and `deposit` accepts only pins that set it.
+ *      2. `bridge` binds the destination. `BridgeSpec` carries a `recipient`, and a pin
+ *         says which calldata word of its selector holds the recipient and which holds the
+ *         destination number, so the announcement is checked against the bytes that are
+ *         actually sent.
+ *      3. `setPin` refuses `transfer` and `transferFrom`. Users hold an allowance pointing
+ *         at this router, so pinning either selector would turn one owner mistake into a
+ *         drain of every standing allowance.
+ *      4. `approve` is bounded: `type(uint256).max` is refused, the token has to have code,
+ *         and every allowance a route granted is set back to 0 before the route ends.
+ *      5. `out.recipient` cannot be this contract. Output sent here is not "sent", it is
+ *         stranded, and the next route sweeps it to whoever ran that one.
+ *      6. `Routed.referrer` names an address only when it was actually paid, and `Bridged`
+ *         carries the amount that actually left.
+ *      7. Ownership moves in two steps (`transferOwnership` then `acceptOwnership`), so a
+ *         mistyped address cannot take the role away from everyone.
+ *
  *      ## The security claim, stated so it can be checked
  *
  *      1. **The router holds nothing between transactions.** Every entry point ends by
@@ -33,16 +61,18 @@ pragma solidity 0.8.28;
  *         rejects native that arrives outside a route, so native cannot accumulate here
  *         at all except through a forced send (SELFDESTRUCT or a block reward), which the
  *         final sweep hands to the next caller.
- *      2. **No standing allowance ever points at this contract.** The router pulls an
- *         exact amount with `transferFrom` and approves downstream spenders for an exact
- *         amount inside the route. There is no "approve the router once and forget"
- *         pattern, so a bug in a later version cannot reach into a wallet that used an
- *         earlier one.
+ *      2. **No allowance survives a route, in either direction.** The router pulls an exact
+ *         amount with `transferFrom`, so there is no "approve the router once and forget"
+ *         pattern pointing at it. In the other direction, every `approve` the route makes
+ *         is recorded in transient storage and set back to 0 before the entry point
+ *         returns, so an allowance this contract granted cannot outlive the transaction
+ *         that needed it. That closes the case the sweep never covered: a token that is
+ *         neither the input nor the output of this route.
  *      3. **No arbitrary call target.** Every call in the route is checked against an
  *         owner-curated pin: target, selector, and (unless the target is a proxy) the
  *         keccak256 of its runtime code. `approve` is checked against the spender instead
  *         of the token, because the token is the user's own asset while the spender is the
- *         address that receives power over it.
+ *         address that receives power over it, and the token still has to be a contract.
  *      4. **No DELEGATECALL anywhere.** The `Call` struct has no call-type field, so the
  *         router cannot be asked to borrow code. `scripts/build-router.mjs` sweeps the
  *         compiled runtime for opcodes 0xf4 and 0xf2 and refuses to write the artifact if
@@ -51,7 +81,12 @@ pragma solidity 0.8.28;
  *      5. **The owner cannot move funds.** The owner sets pins, the fee recipient, the
  *         referrer registry, the guardian, and the pause flag. There is no function on
  *         this contract, owner-gated or not, that moves a balance the contract is not
- *         already in the middle of routing.
+ *         already in the middle of routing. `setPin` refuses the two selectors that would
+ *         have turned that claim into a technicality, `transfer` and `transferFrom`.
+ *      6. **Which pins the fee-free door accepts is an explicit owner decision.** `deposit`
+ *         charges nothing, so it may only run pins whose `allowedForDeposit` bit is set.
+ *         A DEX pinned for `swap` is not reachable through `deposit` unless the owner said
+ *         so in that pin, one selector at a time.
  *
  *      Together those bound the worst case of any single bug to the funds inside that one
  *      transaction, which are the funds the caller chose to put in.
@@ -69,7 +104,8 @@ pragma solidity 0.8.28;
  *      the founder decided the nominal rate is not collected (`G10` item c).
  *
  *      `deposit` has no fee at all. Its floor is 0. A vault deposit is not a trade and the
- *      fee table gives it no rate.
+ *      fee table gives it no rate. That is exactly why it needs its own pin bit: a rate of
+ *      zero on a door that reaches every pinned DEX is a free swap, not a deposit.
  *
  *      The fee rounds up, matching the hook and its client mirror. The referrer split
  *      rounds down out of the fee, so the two parts can never exceed the fee.
@@ -91,26 +127,32 @@ pragma solidity 0.8.28;
  *
  *      ## Requires EIP-1153
  *
- *      The reentrancy guard uses transient storage (TSTORE/TLOAD). Every chain in this
- *      repository's chain table is post-Cancun, and the fee hook is already compiled with
- *      `evmVersion = cancun` for the same reason. A chain without EIP-1153 would revert on
- *      the first entry rather than silently run unguarded, which is the correct failure.
+ *      The reentrancy guard and the approval log both use transient storage (TSTORE/TLOAD).
+ *      Every chain in this repository's chain table is post-Cancun, and the fee hook is
+ *      already compiled with `evmVersion = cancun` for the same reason. A chain without
+ *      EIP-1153 would revert on the first entry rather than silently run unguarded, which
+ *      is the correct failure. `scripts/deploy-router.mjs` proves the opcode runs on the
+ *      target chain with an `eth_call` before it deploys anything.
  *
  *      ## The bridge path
  *
  *      `bridge` runs the same order as `swap` and charges the same fee, but it has no
  *      `OutSpec`, because the output lands on another chain and cannot be measured here.
- *      What takes its place is `BridgeSpec`, which announces nothing more than where the
- *      money is going: a destination number and the address that takes it there. The
- *      target is checked against the last call in the route, so the announcement is a
- *      claim this contract verifies rather than a label it copies into a log.
+ *      What takes its place is `BridgeSpec`: a destination number, the address that takes
+ *      the money there, and the address that receives it on the far side. All three are
+ *      checked against the route rather than copied into a log. The target is checked
+ *      against the last call, and the recipient and the destination number are read back
+ *      out of that call's own calldata at the word offsets its pin declares.
  *
- *      The router knows nothing about any particular bridge. A CCTP transfer is an
+ *      The router still knows nothing about any particular bridge. A CCTP transfer is an
  *      `approve` followed by a `depositForBurn`, both of them ordinary pinned calls, and
- *      the adapter that builds them lives in TypeScript (`lib/router/cctp.ts`). Adding a
- *      second bridge adds pins and a call builder, never a line in here.
+ *      the adapter that builds them lives in TypeScript (`lib/router/cctp.ts`). What the
+ *      contract learned in v1.1 is not how a bridge works but where in a pinned selector's
+ *      arguments those two values sit, and that is one number per pin, supplied by the
+ *      same review that decided to pin the selector at all. Adding a second bridge adds
+ *      pins and a call builder, never a line in here.
  *
- *      ## Not in v1
+ *      ## Not in v1.1
  *
  *      There are no EIP-712 orders, no order book, no partial fills, no RFQ, no proxy, no
  *      custody, no fee tiers, no surplus capture (`FD1` keeps v1 at zero and asks only for
@@ -149,22 +191,35 @@ contract DeSpellRouter {
     /// @notice `balanceOf(address)`.
     bytes4 internal constant SELECTOR_BALANCE_OF = 0x70a08231;
 
-    /// @notice `transfer(address,uint256)`.
+    /// @notice `transfer(address,uint256)`. Never pinnable. See `setPin`.
     bytes4 internal constant SELECTOR_TRANSFER = 0xa9059cbb;
 
-    /// @notice `transferFrom(address,address,uint256)`.
+    /// @notice `transferFrom(address,address,uint256)`. Never pinnable. See `setPin`.
     bytes4 internal constant SELECTOR_TRANSFER_FROM = 0x23b872dd;
 
     /// @notice A well formed `approve(address,uint256)` is 4 + 32 + 32 bytes. Anything else
     ///         is rejected rather than parsed, the same rule the hook applies.
     uint256 internal constant APPROVE_CALLDATA_LENGTH = 68;
 
+    /// @notice "This selector has no such argument" in a pin's argument descriptor.
+    uint8 public constant NO_ARGUMENT_WORD = 0xff;
+
+    /// @notice Highest argument word index a pin may point at. A reviewed bridge entry point
+    ///         puts its recipient and destination in the fixed head of its calldata, so a
+    ///         descriptor that points past word 31 is a mistake rather than a use case.
+    uint8 public constant MAX_ARGUMENT_WORD = 31;
+
     /// @notice Version string that goes into the CREATE2 salt. Part of the deployed code so
-    ///         an address can be asked what it is.
-    string public constant VERSION = "v1";
+    ///         an address can be asked what it is. `scripts/build-router.mjs` reads this
+    ///         literal out of the source, so the salt cannot drift from the deployed code.
+    string public constant VERSION = "v1.1";
 
     /// @notice Transient slot holding the reentrancy flag.
     bytes32 internal constant REENTRANCY_SLOT = keccak256("despell.router.v1.reentrancy");
+
+    /// @notice Transient slot holding the number of allowances this route granted. The pairs
+    ///         themselves live in the slots above it, two words each.
+    bytes32 internal constant APPROVAL_LOG_SLOT = keccak256("despell.router.v1.approvalLog");
 
     // -- Call shapes ---------------------------------------------------------
 
@@ -207,21 +262,45 @@ contract DeSpellRouter {
     /// @notice Where a bridge route is sending the money. This is the bridge path's stand-in
     ///         for `OutSpec`, and it deliberately asks for no output measurement: the output
     ///         arrives on another chain, so nothing this contract can read would be the
-    ///         truth about it.
+    ///         truth about it. What it can do instead is check that the three things it
+    ///         announces are the three things the route actually does.
     /// @dev `destinationDomainOrChainId` is whatever number the bridge itself uses to name a
     ///      destination. CCTP calls it a domain (Base is 6, Arbitrum is 3); a canonical
     ///      rollup bridge has no such number and uses the destination chain id. The router
-    ///      never interprets it, it only puts it in the log, which is the one place an
-    ///      indexer can learn where a route went without decoding a bridge's calldata.
-    ///      `bridgeTarget` is checked against the last call of the route, so it cannot
-    ///      disagree with what actually happened.
+    ///      never interprets it, but it does compare it with the word the bridge call
+    ///      carries, whenever that call's pin declares which word that is.
+    ///
+    ///      `bridgeTarget` is checked against the last call of the route.
+    ///
+    ///      `recipient` is the address that receives the money on the far chain. It is
+    ///      compared with the word the bridge call carries, and a bridge whose pin declares
+    ///      no recipient word must be called with `recipient == address(0)`, because this
+    ///      contract does not put a value in a log that it could not verify.
     struct BridgeSpec {
         uint256 destinationDomainOrChainId;
         address bridgeTarget;
+        address recipient;
     }
 
     /// @notice One entry of the allowlist.
     /// @dev `allowed` says whether this (address, selector) pair may be used at all.
+    ///
+    ///      `allowedForDeposit` says whether it may also be used through `deposit`, the
+    ///      entry point whose fee rate is a constant zero. Without this bit `deposit` is a
+    ///      second door onto the same list with the fee turned off, which is what the
+    ///      2026-09-11 audit found (`C3`). The bit is off by default, so opening it is
+    ///      always something the owner did on purpose, per pin.
+    ///
+    ///      `recipientWord` and `domainWord` are the pin's argument descriptor, used by
+    ///      `bridge` only. They are 0-based word indexes into the call's calldata after the
+    ///      4 byte selector, and `NO_ARGUMENT_WORD` (0xff) means the selector has no such
+    ///      argument. For CCTP's
+    ///      `depositForBurn(uint256,uint32,bytes32,address,bytes32,uint256,uint32)` the
+    ///      destination domain is word 1 and the mint recipient is word 2. Every bridge
+    ///      puts them somewhere else, which is why this is per pin rather than per
+    ///      contract: the review that decided to pin a selector is the review that knows
+    ///      where its arguments are.
+    ///
     ///      `codeHash` is the expected `address.codehash`, and `bytes32(0)` turns the check
     ///      off. A proxy is the case that needs the distinction: its own runtime code is
     ///      stable, so pinning it works, but it says nothing about the implementation behind
@@ -229,11 +308,15 @@ contract DeSpellRouter {
     ///      `lib/router/pins.ts` sends the proxy's own hash (stricter, and free) and marks
     ///      the entry `codeHashGuaranteed: false` so an operator reading the list is not
     ///      misled. `bytes32(0)` stays available for a target whose code is expected to move.
+    ///
     ///      `spender` is zero for a call-target pin. For an `approve` pin it is the pinned
     ///      spender itself, which is also the address the key was built from, so the two
     ///      roles cannot be confused for each other.
     struct Pin {
         bool allowed;
+        bool allowedForDeposit;
+        uint8 recipientWord;
+        uint8 domainWord;
         bytes32 codeHash;
         address spender;
     }
@@ -244,13 +327,18 @@ contract DeSpellRouter {
     ///         pause and unpause. Cannot move funds.
     address public owner;
 
+    /// @notice Nominated by the owner, becomes the owner by calling `acceptOwnership`. Zero
+    ///         means no handover is in flight.
+    address public pendingOwner;
+
     /// @notice May pause and nothing else. Zero means no guardian.
     address public guardian;
 
     /// @notice Where the DeSpell share of each fee goes.
     address public feeRecipient;
 
-    /// @notice While true, `swap` and `deposit` revert. Pins and balances are untouched.
+    /// @notice While true, `swap`, `deposit` and `bridge` revert. Pins and balances are
+    ///         untouched.
     bool public paused;
 
     /// @notice `pinKey(address, selector)` to its pin.
@@ -263,8 +351,9 @@ contract DeSpellRouter {
     // -- Events --------------------------------------------------------------
 
     /// @notice One completed route. `fee` is in the input token. `referrer` is the address
-    ///         that was actually paid, so it is zero when the caller named an unregistered
-    ///         one. `surplus` is observed, never captured, in v1.
+    ///         that was actually paid, so it is zero both when the caller named an
+    ///         unregistered one and when the registered one's share rounded to nothing.
+    ///         `surplus` is observed, never captured, in v1.
     event Routed(
         address indexed user,
         address indexed tokenIn,
@@ -278,17 +367,21 @@ contract DeSpellRouter {
 
     /// @notice One completed bridge route. There is no `amountOut` and no `tokenOut`, because
     ///         the output is on another chain by the time this log is written. `amountIn` is
-    ///         what arrived here, `fee` came out of it, and the return value of `bridge`
-    ///         says how much of the rest actually left the router, which is smaller than
-    ///         `amountIn - fee` whenever the bridge refunded part of it.
+    ///         what arrived here, `fee` came out of it, and `amountBridged` is how much of
+    ///         the rest actually left the router, which is smaller than `amountIn - fee`
+    ///         whenever the bridge refunded part of it. `recipient` is the far-side address
+    ///         this contract read back out of the bridge call, or zero when the bridge's pin
+    ///         declares no recipient word.
     event Bridged(
         address indexed user,
         address indexed tokenIn,
         uint256 amountIn,
         uint256 fee,
+        uint256 amountBridged,
         address referrer,
         uint256 destinationDomainOrChainId,
-        address indexed bridgeTarget
+        address indexed bridgeTarget,
+        address recipient
     );
 
     /// @notice The fee split, emitted at the moment it is paid, before any routing.
@@ -316,6 +409,9 @@ contract DeSpellRouter {
         address indexed target,
         bytes4 indexed selector,
         bool allowed,
+        bool allowedForDeposit,
+        uint8 recipientWord,
+        uint8 domainWord,
         bytes32 codeHash,
         address spender
     );
@@ -323,11 +419,13 @@ contract DeSpellRouter {
     event ReferrerSet(address indexed referrer, bool registered);
     event GuardianSet(address indexed guardian);
     event PauseSet(bool paused, address indexed by);
+    event OwnershipTransferStarted(address indexed currentOwner, address indexed pendingOwner);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
 
     // -- Errors --------------------------------------------------------------
 
     error NotOwner();
+    error NotPendingOwner();
     error NotPauser();
     error ZeroAddress();
     error RouterPaused();
@@ -339,12 +437,21 @@ contract DeSpellRouter {
     error PullAmountZero();
     error NativeValueMismatch(uint256 expected, uint256 actual);
     error SameTokenRoute(address token);
+    error SelfRecipientForbidden();
     error EmptyRoute();
     error CallDataTooShort(uint256 index);
     error SelfCallForbidden(uint256 index);
     error ApproveValueForbidden(uint256 index);
     error MalformedApprove(uint256 index);
+    error UnboundedApprove(uint256 index);
+    error ApproveTargetHasNoCode(uint256 index, address target);
+    error ApprovalResetFailed(address token, address spender);
     error TargetNotPinned(address target, bytes4 selector);
+    error PinNotAllowedForDeposit(address target, bytes4 selector);
+    error PinSelectorForbidden(bytes4 selector);
+    error PinArgumentWordsForbidden(address target, bytes4 selector);
+    error ArgumentWordOutOfRange(uint8 word);
+    error DuplicateArgumentWord(uint8 word);
     error CodeHashMismatch(address target, bytes32 expected, bytes32 actual);
     error PinRoleMismatch(address target, bytes4 selector, address spender);
     error SelfPinForbidden();
@@ -355,6 +462,10 @@ contract DeSpellRouter {
     error TransferFromFailed(address token, address from, uint256 amount);
     error NativeTransferFailed(address to, uint256 amount);
     error BridgeTargetMismatch(address announced, address lastCall);
+    error BridgeArgumentMissing(uint256 needed, uint256 length);
+    error BridgeRecipientMismatch(address announced, uint256 inCallData);
+    error BridgeRecipientUnverifiable(address target, bytes4 selector);
+    error BridgeDomainMismatch(uint256 announced, uint256 inCallData);
 
     // -- Construction --------------------------------------------------------
 
@@ -420,15 +531,21 @@ contract DeSpellRouter {
         nonReentrant
         returns (uint256 amountOut)
     {
-        amountOut =
-            _route(pull, calls, effectiveSwapRatePpb(fee.ratePpb), fee.referrer, fee.referrerSharePpb, out);
+        amountOut = _route(
+            pull, calls, effectiveSwapRatePpb(fee.ratePpb), fee.referrer, fee.referrerSharePpb, out, false
+        );
     }
 
     /**
      * @notice Deposit into a reviewed vault through one or more steps. No fee: a deposit is
      *         not a trade, and its floor is 0.
+     * @dev Because the rate here is a constant zero, this entry point only accepts pins the
+     *      owner marked `allowedForDeposit`. Every call in the route is checked against that
+     *      bit, the `approve` steps included, so a route cannot be half deposit and half
+     *      free swap.
      * @param pull  What to take from the caller.
-     * @param calls The route. Every call is checked against the pin allowlist.
+     * @param calls The route. Every call is checked against the pin allowlist and its
+     *              deposit bit.
      * @param out   Output token (usually the vault share), recipient, and minimum.
      * @return amountOut How many output tokens this route produced.
      */
@@ -438,7 +555,7 @@ contract DeSpellRouter {
         nonReentrant
         returns (uint256 amountOut)
     {
-        amountOut = _route(pull, calls, 0, address(0), 0, out);
+        amountOut = _route(pull, calls, 0, address(0), 0, out, true);
     }
 
     /**
@@ -447,14 +564,16 @@ contract DeSpellRouter {
      * @dev The order is `swap`'s order, minus the output measurement.
      *
      *      1. Refuse everything structurally wrong before touching a balance, including a
-     *         `BridgeSpec` whose target is not the route's last call.
+     *         `BridgeSpec` whose target is not the route's last call, and one whose
+     *         recipient or destination number disagrees with the bytes that call carries.
      *      2. Pull, and measure what arrived rather than trusting `pull.amount`.
      *      3. Pay the fee out of the input token before any route step runs.
      *      4. Run the route. The last step is the bridge call itself.
-     *      5. Sweep. After this the router holds none of the input token and no native,
+     *      5. Put every allowance the route granted back to 0.
+     *      6. Sweep. After this the router holds none of the input token and no native,
      *         whether the bridge took the whole amount or refunded part of it.
      *
-     *      Step 5 is what makes a refunding bridge safe to route through: the refund lands
+     *      Step 6 is what makes a refunding bridge safe to route through: the refund lands
      *      here and leaves again to `msg.sender` in the same transaction, so a bridge that
      *      accepts less than it was offered costs the caller nothing but gas.
      *
@@ -464,7 +583,7 @@ contract DeSpellRouter {
      * @param calls       The route. Every call is checked against the pin allowlist, and the
      *                    last one must be the bridge named in `destination`.
      * @param fee         Requested rate and referrer split. The rate is clamped up.
-     * @param destination Where the money is going, for the log and for the target check.
+     * @param destination Where the money is going. Every field is checked, not copied.
      * @return amountBridged How much of the input actually left this contract, measured as
      *         the router's own balance change across `calls`. It is `pull.amount` minus the
      *         fee when the bridge took everything, and less when the bridge refunded.
@@ -481,9 +600,16 @@ contract DeSpellRouter {
         if (calls.length == 0) revert EmptyRoute();
         if (destination.bridgeTarget == address(0)) revert ZeroAddress();
 
-        address lastTarget = calls[calls.length - 1].target;
-        if (lastTarget != destination.bridgeTarget) {
-            revert BridgeTargetMismatch(destination.bridgeTarget, lastTarget);
+        // Scoped so the two locals this check needs are gone before the route runs. Without
+        // the scope the function carries them all the way to the log and the legacy code
+        // generator runs out of reachable stack slots.
+        {
+            uint256 lastIndex = calls.length - 1;
+            address lastTarget = calls[lastIndex].target;
+            if (lastTarget != destination.bridgeTarget) {
+                revert BridgeTargetMismatch(destination.bridgeTarget, lastTarget);
+            }
+            _checkBridgeArguments(lastIndex, calls[lastIndex], destination);
         }
 
         uint256 pulled = _pull(pull);
@@ -491,23 +617,44 @@ contract DeSpellRouter {
             pull.token, pulled, effectiveSwapRatePpb(fee.ratePpb), fee.referrer, fee.referrerSharePpb
         );
 
-        uint256 beforeCalls = _selfBalance(pull.token);
-        _execute(calls);
-        uint256 afterCalls = _selfBalance(pull.token);
-        amountBridged = beforeCalls > afterCalls ? beforeCalls - afterCalls : 0;
+        {
+            uint256 beforeCalls = _selfBalance(pull.token);
+            _execute(calls, false);
+            uint256 afterCalls = _selfBalance(pull.token);
+            amountBridged = beforeCalls > afterCalls ? beforeCalls - afterCalls : 0;
+        }
+
+        _resetApprovals();
 
         // The input token is its own output here, so the sweep is `swap`'s sweep with the
         // input named twice and the caller as the recipient: everything left goes back.
         _sweep(pull.token, pull.token, msg.sender);
 
+        _emitBridged(pull.token, pulled, feeAmount, amountBridged, paidReferrer, destination);
+    }
+
+    /// @dev The `Bridged` log, moved into its own frame. Nine event fields plus everything
+    ///      `bridge` still holds live is more than the legacy code generator can reach on the
+    ///      stack, and a private call is the cheapest way to hand it a fresh frame. Behaviour
+    ///      is identical: this is the only caller and it runs at the end of a successful route.
+    function _emitBridged(
+        address tokenIn,
+        uint256 amountIn,
+        uint256 feeAmount,
+        uint256 amountBridged,
+        address paidReferrer,
+        BridgeSpec calldata destination
+    ) private {
         emit Bridged(
             msg.sender,
-            pull.token,
-            pulled,
+            tokenIn,
+            amountIn,
             feeAmount,
+            amountBridged,
             paidReferrer,
             destination.destinationDomainOrChainId,
-            destination.bridgeTarget
+            destination.bridgeTarget,
+            destination.recipient
         );
     }
 
@@ -545,36 +692,86 @@ contract DeSpellRouter {
 
     /**
      * @notice Add or remove one allowlist entry.
-     * @dev The `approve` role and the call-target role are kept apart by construction. An
+     * @dev Three rules are enforced here rather than trusted to the operator.
+     *
+     *      The `approve` role and the call-target role are kept apart by construction. An
      *      `approve` pin must name the pinned address as its own spender, and a call-target
-     *      pin must name no spender at all, so neither can be read as the other.
-     * @param target   Call target for a normal pin, or the approved spender for an
-     *                 `approve` pin.
-     * @param selector The 4 byte selector this pin authorises.
-     * @param allowed  False deletes the entry.
-     * @param codeHash Expected `target.codehash`, or `bytes32(0)` to skip the check because
-     *                 the target is a proxy and its code hash guarantees nothing.
-     * @param spender  `target` for an `approve` pin, zero otherwise.
+     *      pin must name no spender at all, so neither can be read as the other. An
+     *      `approve` pin also carries no argument descriptor, because `approve` has neither
+     *      a recipient nor a destination.
+     *
+     *      `transfer` and `transferFrom` are never pinnable. Users give this router an
+     *      allowance so `_pull` can take the exact input amount, so pinning either selector
+     *      would let anyone route `token.transferFrom(victim, attacker, amount)` through a
+     *      single call and empty every standing allowance. The owner cannot move funds, and
+     *      refusing these two selectors is what keeps that from being a formality.
+     *
+     *      An argument word index must be a real word (at most `MAX_ARGUMENT_WORD`) or
+     *      `NO_ARGUMENT_WORD`, and the recipient and the destination cannot be the same
+     *      word.
+     * @param target            Call target for a normal pin, or the approved spender for an
+     *                          `approve` pin.
+     * @param selector          The 4 byte selector this pin authorises.
+     * @param allowed           False deletes the entry.
+     * @param allowedForDeposit Whether `deposit`, the fee-free entry point, may run it.
+     * @param recipientWord     Word index of the far-side recipient in this selector's
+     *                          calldata, or `NO_ARGUMENT_WORD`.
+     * @param domainWord        Word index of the destination domain or chain id, or
+     *                          `NO_ARGUMENT_WORD`.
+     * @param codeHash          Expected `target.codehash`, or `bytes32(0)` to skip the check
+     *                          because the target is a proxy and its code hash guarantees
+     *                          nothing.
+     * @param spender           `target` for an `approve` pin, zero otherwise.
      */
-    function setPin(address target, bytes4 selector, bool allowed, bytes32 codeHash, address spender)
-        external
-        onlyOwner
-    {
+    function setPin(
+        address target,
+        bytes4 selector,
+        bool allowed,
+        bool allowedForDeposit,
+        uint8 recipientWord,
+        uint8 domainWord,
+        bytes32 codeHash,
+        address spender
+    ) external onlyOwner {
         if (target == address(0)) revert ZeroAddress();
         if (target == address(this)) revert SelfPinForbidden();
+        if (selector == SELECTOR_TRANSFER || selector == SELECTOR_TRANSFER_FROM) {
+            revert PinSelectorForbidden(selector);
+        }
         if (selector == SELECTOR_APPROVE) {
             if (spender != target) revert PinRoleMismatch(target, selector, spender);
+            if (recipientWord != NO_ARGUMENT_WORD || domainWord != NO_ARGUMENT_WORD) {
+                revert PinArgumentWordsForbidden(target, selector);
+            }
         } else if (spender != address(0)) {
             revert PinRoleMismatch(target, selector, spender);
+        }
+        if (recipientWord != NO_ARGUMENT_WORD && recipientWord > MAX_ARGUMENT_WORD) {
+            revert ArgumentWordOutOfRange(recipientWord);
+        }
+        if (domainWord != NO_ARGUMENT_WORD && domainWord > MAX_ARGUMENT_WORD) {
+            revert ArgumentWordOutOfRange(domainWord);
+        }
+        if (recipientWord != NO_ARGUMENT_WORD && recipientWord == domainWord) {
+            revert DuplicateArgumentWord(recipientWord);
         }
 
         bytes32 key = pinKey(target, selector);
         if (allowed) {
-            pins[key] = Pin({allowed: true, codeHash: codeHash, spender: spender});
+            pins[key] = Pin({
+                allowed: true,
+                allowedForDeposit: allowedForDeposit,
+                recipientWord: recipientWord,
+                domainWord: domainWord,
+                codeHash: codeHash,
+                spender: spender
+            });
         } else {
             delete pins[key];
         }
-        emit PinSet(key, target, selector, allowed, codeHash, spender);
+        emit PinSet(
+            key, target, selector, allowed, allowedForDeposit, recipientWord, domainWord, codeHash, spender
+        );
     }
 
     /// @notice Move where the DeSpell share of the fee goes. Does not touch any balance.
@@ -610,11 +807,26 @@ contract DeSpellRouter {
         emit PauseSet(false, msg.sender);
     }
 
-    /// @notice Hand the owner role over. Still cannot move funds, in either pair of hands.
+    /**
+     * @notice Nominate the next owner. The role does not move until that address calls
+     *         `acceptOwnership`.
+     * @dev One step would mean a mistyped address ends the owner role forever: pins could
+     *      never be added or removed and the router could never be unpaused. Zero cancels a
+     *      nomination that has not been accepted yet, which is safe here precisely because
+     *      nominating is not transferring.
+     */
     function transferOwnership(address newOwner) external onlyOwner {
-        if (newOwner == address(0)) revert ZeroAddress();
-        emit OwnershipTransferred(owner, newOwner);
-        owner = newOwner;
+        pendingOwner = newOwner;
+        emit OwnershipTransferStarted(owner, newOwner);
+    }
+
+    /// @notice Take the owner role this address was nominated for. Still cannot move funds.
+    function acceptOwnership() external {
+        if (msg.sender != pendingOwner || msg.sender == address(0)) revert NotPendingOwner();
+        address previousOwner = owner;
+        owner = msg.sender;
+        pendingOwner = address(0);
+        emit OwnershipTransferred(previousOwner, msg.sender);
     }
 
     // -- Routing -------------------------------------------------------------
@@ -627,8 +839,12 @@ contract DeSpellRouter {
      *      3. Pay the fee immediately, out of the input token, before any route step runs.
      *         A route that reverts later reverts the fee with it.
      *      4. Snapshot the output balance, run the route, and measure the difference.
-     *      5. Enforce the minimum the user was shown.
-     *      6. Sweep everything out.
+     *      5. Put every allowance the route granted back to 0.
+     *      6. Enforce the minimum the user was shown.
+     *      7. Sweep everything out.
+     * @param depositEntry True when the caller came in through `deposit`, the entry point
+     *        that charges nothing. Every pin the route uses then has to carry the deposit
+     *        bit as well.
      */
     function _route(
         Pull calldata pull,
@@ -636,10 +852,14 @@ contract DeSpellRouter {
         uint256 ratePpb,
         address referrer,
         uint32 referrerSharePpb,
-        OutSpec calldata out
+        OutSpec calldata out,
+        bool depositEntry
     ) private returns (uint256 amountOut) {
         if (paused) revert RouterPaused();
         if (out.recipient == address(0)) revert ZeroAddress();
+        // Output "sent" to this contract is not sent, it is stranded: the balance check
+        // passes, nothing reverts, and the next route sweeps it to whoever ran that one.
+        if (out.recipient == address(this)) revert SelfRecipientForbidden();
         if (out.surplusSharePpb != 0) revert SurplusShareNotZero(out.surplusSharePpb);
         if (referrerSharePpb > MAX_REFERRER_PPB) revert ReferrerShareTooHigh(referrerSharePpb);
         if (pull.amount == 0) revert PullAmountZero();
@@ -651,8 +871,11 @@ contract DeSpellRouter {
             _takeFee(pull.token, pulled, ratePpb, referrer, referrerSharePpb);
 
         uint256 outBefore = _selfBalance(out.token);
-        _execute(calls);
+        _execute(calls, depositEntry);
         amountOut = _selfBalance(out.token) - outBefore;
+
+        _resetApprovals();
+
         if (amountOut < out.minAmount) revert InsufficientOutput(amountOut, out.minAmount);
 
         _sweep(pull.token, out.token, out.recipient);
@@ -677,7 +900,9 @@ contract DeSpellRouter {
     }
 
     /// @dev Pays the fee out of the input token and returns the amount and the referrer that
-    ///      was actually paid. Both parts round so that they can never exceed the fee.
+    ///      was actually paid. Both parts round so that they can never exceed the fee. A
+    ///      registered referrer whose share rounds down to nothing is not named, because the
+    ///      event says "the address that was paid" and that address received nothing.
     function _takeFee(
         address token,
         uint256 amount,
@@ -690,8 +915,8 @@ contract DeSpellRouter {
 
         uint256 referrerAmount;
         if (referrer != address(0) && referrers[referrer]) {
-            paidReferrer = referrer;
             referrerAmount = (feeAmount * referrerSharePpb) / PPB_DENOMINATOR;
+            if (referrerAmount != 0) paidReferrer = referrer;
         }
         uint256 recipientAmount = feeAmount - referrerAmount;
 
@@ -702,7 +927,7 @@ contract DeSpellRouter {
     }
 
     /// @dev Runs the route. Every step is checked before it is made, never after.
-    function _execute(Call[] calldata calls) private {
+    function _execute(Call[] calldata calls, bool depositEntry) private {
         uint256 length = calls.length;
         for (uint256 index = 0; index < length; ++index) {
             Call calldata item = calls[index];
@@ -712,9 +937,10 @@ contract DeSpellRouter {
             bytes4 selector = bytes4(item.data[0:4]);
             if (selector == SELECTOR_APPROVE) {
                 if (item.value != 0) revert ApproveValueForbidden(index);
-                _checkApprove(index, item.data);
+                address spender = _checkApprove(index, item.target, item.data, depositEntry);
+                _recordApproval(item.target, spender);
             } else {
-                _checkPin(item.target, selector);
+                _checkPin(item.target, selector, depositEntry);
             }
 
             (bool ok, bytes memory returnData) = item.target.call{value: item.value}(item.data);
@@ -728,26 +954,43 @@ contract DeSpellRouter {
      *      The target of an approve is the token, which is whatever the user happens to
      *      hold, so pinning it would mean reviewing every token in existence before anyone
      *      could trade it. The spender is the address that walks away with power over the
-     *      allowance, and that is the address worth reviewing. The router only ever approves
-     *      the exact amount a step needs, and the sweep at the end means a leftover
-     *      allowance has nothing left to reach. `value` is forced to 0 on this path so an
-     *      unreviewed target cannot be handed native along the way.
+     *      allowance, and that is the address worth reviewing. `value` is forced to 0 on
+     *      this path so an unreviewed target cannot be handed native along the way.
+     *
+     *      The target is not reviewed, but three things about it are still checked, because
+     *      "we do not review the token" is not the same as "anything goes". It has to be a
+     *      contract, so this entry point cannot be used as a machine for calling arbitrary
+     *      addresses with an arbitrary 4 byte selector. The amount cannot be
+     *      `type(uint256).max`, because an unlimited allowance is never what a route step
+     *      needs. And the allowance is written down and set back to 0 before the entry point
+     *      returns, so the leftover cannot outlive the transaction even when the token is
+     *      neither the input nor the output and the final sweep therefore never touches it.
      *
      *      The whole 32 byte word is inspected, so an encoding with rubbish in the upper 12
      *      bytes fails closed. That is the same rule hook v3 applies to the same selector.
+     * @return spender The pinned spender this approval points at.
      */
-    function _checkApprove(uint256 index, bytes calldata data) private view {
+    function _checkApprove(uint256 index, address target, bytes calldata data, bool depositEntry)
+        private
+        view
+        returns (address spender)
+    {
         if (data.length != APPROVE_CALLDATA_LENGTH) revert MalformedApprove(index);
         uint256 word = uint256(bytes32(data[4:36]));
         if (word > type(uint160).max) revert MalformedApprove(index);
-        _checkPin(address(uint160(word)), SELECTOR_APPROVE);
+        if (uint256(bytes32(data[36:68])) == type(uint256).max) revert UnboundedApprove(index);
+        if (target.code.length == 0) revert ApproveTargetHasNoCode(index, target);
+        spender = address(uint160(word));
+        _checkPin(spender, SELECTOR_APPROVE, depositEntry);
     }
 
-    /// @dev Allowlist check: the pair exists, the role matches, and the code is the code that
-    ///      was reviewed unless the pin says the target is a proxy.
-    function _checkPin(address target, bytes4 selector) private view {
+    /// @dev Allowlist check: the pair exists, the fee-free door was opened for it if that is
+    ///      the door being used, the role matches, and the code is the code that was reviewed
+    ///      unless the pin says the target is a proxy.
+    function _checkPin(address target, bytes4 selector, bool depositEntry) private view {
         Pin storage pin = pins[pinKey(target, selector)];
         if (!pin.allowed) revert TargetNotPinned(target, selector);
+        if (depositEntry && !pin.allowedForDeposit) revert PinNotAllowedForDeposit(target, selector);
 
         if (selector == SELECTOR_APPROVE) {
             if (pin.spender != target) revert PinRoleMismatch(target, selector, pin.spender);
@@ -763,6 +1006,121 @@ contract DeSpellRouter {
     }
 
     /**
+     * @dev Checks that what `BridgeSpec` announces is what the bridge call carries.
+     *
+     *      The pin of the bridge call says which calldata word holds the far-side recipient
+     *      and which holds the destination number. Both are read back out of the call the
+     *      route is about to make and compared with the announcement, so the values in the
+     *      `Bridged` log are claims this contract verified rather than labels a route
+     *      assembler chose. A recipient word compares against the address left-padded into a
+     *      32 byte word, which is how both `bytes32` and `address` arguments are encoded, so
+     *      an encoding with anything in the upper 12 bytes fails closed.
+     *
+     *      A bridge whose pin declares no recipient word must be called with
+     *      `recipient == address(0)`. Announcing a recipient this contract cannot check
+     *      would put an unverified address in the log, which is the thing the bridge path is
+     *      trying not to do. The destination number has no such rule available, because 0 is
+     *      a real CCTP domain (Ethereum) and cannot double as "none"; when a pin declares no
+     *      domain word, that number stays an operator label and the pins for every bridge in
+     *      `lib/router/cctp.ts` declare one.
+     */
+    function _checkBridgeArguments(uint256 index, Call calldata last, BridgeSpec calldata destination)
+        private
+        view
+    {
+        if (last.data.length < 4) revert CallDataTooShort(index);
+        bytes4 selector = bytes4(last.data[0:4]);
+        Pin storage pin = pins[pinKey(last.target, selector)];
+        if (!pin.allowed) revert TargetNotPinned(last.target, selector);
+
+        uint8 recipientWord = pin.recipientWord;
+        if (recipientWord == NO_ARGUMENT_WORD) {
+            if (destination.recipient != address(0)) {
+                revert BridgeRecipientUnverifiable(last.target, selector);
+            }
+        } else {
+            if (destination.recipient == address(0)) revert ZeroAddress();
+            uint256 announced = _argumentWord(last.data, recipientWord);
+            if (announced != uint256(uint160(destination.recipient))) {
+                revert BridgeRecipientMismatch(destination.recipient, announced);
+            }
+        }
+
+        uint8 domainWord = pin.domainWord;
+        if (domainWord != NO_ARGUMENT_WORD) {
+            uint256 announced = _argumentWord(last.data, domainWord);
+            if (announced != destination.destinationDomainOrChainId) {
+                revert BridgeDomainMismatch(destination.destinationDomainOrChainId, announced);
+            }
+        }
+    }
+
+    /// @dev One 32 byte argument word of a call, counted from 0 after the 4 byte selector.
+    function _argumentWord(bytes calldata data, uint8 wordIndex) private pure returns (uint256) {
+        uint256 start = 4 + (uint256(wordIndex) * 32);
+        uint256 needed = start + 32;
+        if (data.length < needed) revert BridgeArgumentMissing(needed, data.length);
+        return uint256(bytes32(data[start:needed]));
+    }
+
+    /**
+     * @dev Writes down one allowance the route just granted, so the route can undo it.
+     *
+     *      Transient storage rather than memory because the record has to survive the
+     *      external call that consumes it and disappear at the end of the transaction. The
+     *      count lives in `APPROVAL_LOG_SLOT` and each pair takes the two slots above it,
+     *      so a route with n approvals uses 2n + 1 transient slots and nothing persistent.
+     */
+    function _recordApproval(address token, address spender) private {
+        bytes32 countSlot = APPROVAL_LOG_SLOT;
+        uint256 count;
+        assembly ("memory-safe") {
+            count := tload(countSlot)
+        }
+        bytes32 pairSlot = bytes32(uint256(countSlot) + 1 + (count * 2));
+        assembly ("memory-safe") {
+            tstore(pairSlot, token)
+            tstore(add(pairSlot, 1), spender)
+            tstore(countSlot, add(count, 1))
+        }
+    }
+
+    /**
+     * @dev Sets every allowance this route granted back to 0 and clears the log.
+     *
+     *      This is what makes "no allowance survives a route" a property of the contract
+     *      rather than of the route. The final sweep only moves the input token, the output
+     *      token and native, so before v1.1 an allowance on any other token stayed behind
+     *      with no owner power able to reach it. A token whose `approve` refuses to write a
+     *      zero makes the whole route revert, which is the right failure: the route asked
+     *      for an allowance it cannot give back.
+     */
+    function _resetApprovals() private {
+        bytes32 countSlot = APPROVAL_LOG_SLOT;
+        uint256 count;
+        assembly ("memory-safe") {
+            count := tload(countSlot)
+        }
+        for (uint256 index = 0; index < count; ++index) {
+            bytes32 pairSlot = bytes32(uint256(countSlot) + 1 + (index * 2));
+            uint256 tokenWord;
+            uint256 spenderWord;
+            assembly ("memory-safe") {
+                tokenWord := tload(pairSlot)
+                spenderWord := tload(add(pairSlot, 1))
+            }
+            address token = address(uint160(tokenWord));
+            address spender = address(uint160(spenderWord));
+            (bool ok, bytes memory data) =
+                token.call(abi.encodeWithSelector(SELECTOR_APPROVE, spender, uint256(0)));
+            if (!_transferSucceeded(ok, data)) revert ApprovalResetFailed(token, spender);
+        }
+        assembly ("memory-safe") {
+            tstore(countSlot, 0)
+        }
+    }
+
+    /**
      * @dev Empties the router. Output first so that it wins if a route ever produced the
      *      output token out of nothing, then the rest of the input back to the caller, then
      *      any native at all. After this the router's balance of the input token, the output
@@ -771,6 +1129,8 @@ contract DeSpellRouter {
      *      Tokens that are neither the input nor the output are the route's own business. A
      *      correct route leaves none behind. One that did would leave it here, and no owner
      *      power can move it, which is the price of the owner having no power to move funds.
+     *      What such a token cannot do any more is stay reachable: `_resetApprovals` runs
+     *      before this and takes the allowance with it.
      */
     function _sweep(address tokenIn, address tokenOut, address recipient) private {
         uint256 outBalance = _selfBalance(tokenOut);

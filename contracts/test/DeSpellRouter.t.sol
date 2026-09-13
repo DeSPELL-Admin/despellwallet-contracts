@@ -37,6 +37,14 @@ abstract contract RouterTestBase is StdAssertions, StdInvariant, StdUtils {
 
     bytes4 internal constant APPROVE_SELECTOR = 0x095ea7b3;
 
+    /// @dev The two selectors `setPin` refuses outright, spelled out here so the tests name
+    ///      the same literals the contract does.
+    bytes4 internal constant TRANSFER_SELECTOR = 0xa9059cbb;
+    bytes4 internal constant TRANSFER_FROM_SELECTOR = 0x23b872dd;
+
+    /// @dev `DeSpellRouter.NO_ARGUMENT_WORD`: "this selector has no such argument".
+    uint8 internal constant NO_WORD = 0xff;
+
     /// @dev PUSH aware linear sweep for DELEGATECALL (0xf4) and CALLCODE (0xf2). Skipping the
     ///      immediate data of PUSH1..PUSH32 is what stops a constant that happens to contain
     ///      0xf4 from being read as an opcode. `scripts/build-router.mjs` runs the same sweep
@@ -51,6 +59,19 @@ abstract contract RouterTestBase is StdAssertions, StdInvariant, StdUtils {
             else index += 1;
         }
     }
+
+    /// @dev `allowance` read through a staticcall, so a target that is not a token answers 0
+    ///      instead of reverting inside an assertion.
+    function _allowanceOrZero(address token, address holder, address spender)
+        internal
+        view
+        returns (uint256)
+    {
+        (bool ok, bytes memory data) =
+            token.staticcall(abi.encodeWithSelector(0xdd62ed3e, holder, spender));
+        if (!ok || data.length < 32) return 0;
+        return abi.decode(data, (uint256));
+    }
 }
 
 /// @notice Everything the router tests need on chain, wired once.
@@ -58,6 +79,10 @@ abstract contract RouterFixture is RouterTestBase {
     DeSpellRouter internal router;
     MockERC20 internal tokenIn;
     MockERC20 internal tokenOut;
+    /// @dev A third token that is never pinned as a call target and is neither the input nor
+    ///      the output of any route. It exists so a route can approve a token the final sweep
+    ///      will never touch, which is the one case `_resetApprovals` is the sole defence for.
+    MockERC20 internal stray;
     MockRouterDex internal dex;
     MockRouterVault internal vault;
     MockWeth internal weth;
@@ -70,6 +95,7 @@ abstract contract RouterFixture is RouterTestBase {
     address internal constant REFERRER = address(0xBEEF);
     address internal constant USER = address(0xB0B);
     address internal constant RECIPIENT = address(0xCAFE);
+    address internal constant NOMINEE = address(0x0FF1CE);
 
     uint256 internal constant PPB = 1_000_000_000;
 
@@ -77,13 +103,28 @@ abstract contract RouterFixture is RouterTestBase {
     ///      would do; using a real one keeps the tests readable next to `lib/router/cctp.ts`.
     uint32 internal constant DESTINATION_DOMAIN = 6;
 
+    /// @dev Arbitrum One, the destination number the native bridge mock is called with. A
+    ///      canonical rollup bridge has no domain table, so it names a chain id instead.
+    uint256 internal constant DESTINATION_CHAIN_ID = 42_161;
+
     /// @dev CCTP's "any address may receive this" sentinel.
     bytes32 internal constant NO_DESTINATION_CALLER = bytes32(0);
+
+    /// @dev `depositForBurn(uint256 amount, uint32 destinationDomain, bytes32 mintRecipient, ...)`
+    ///      puts the destination domain in word 1 and the mint recipient in word 2.
+    uint8 internal constant CCTP_DOMAIN_WORD = 1;
+    uint8 internal constant CCTP_RECIPIENT_WORD = 2;
+
+    /// @dev `bridgeNative(uint256 destinationChainId, address recipient)` puts them the other
+    ///      way round. The descriptor lives in the pin precisely because of this.
+    uint8 internal constant NATIVE_BRIDGE_DOMAIN_WORD = 0;
+    uint8 internal constant NATIVE_BRIDGE_RECIPIENT_WORD = 1;
 
     function _deployFixture() internal {
         router = new DeSpellRouter(OWNER, FEE_RECIPIENT, GUARDIAN);
         tokenIn = new MockERC20();
         tokenOut = new MockERC20();
+        stray = new MockERC20();
         dex = new MockRouterDex();
         vault = new MockRouterVault(address(tokenIn));
         weth = new MockWeth();
@@ -91,34 +132,113 @@ abstract contract RouterFixture is RouterTestBase {
         nativeBridge = new MockNativeBridge();
 
         vm.startPrank(OWNER);
-        router.setPin(address(dex), MockRouterDex.swap.selector, true, address(dex).codehash, address(0));
+        // The DEX is pinned for the swap path only. Every one of its pins, the `approve` pin
+        // included, leaves `allowedForDeposit` false, so the fee-free door cannot reach it.
+        // That is finding C3 of the 2026-09-11 audit, and `handleDepositThroughDex` in the
+        // invariant handler is the regression detector for it.
         router.setPin(
-            address(dex), MockRouterDex.buyWithNative.selector, true, address(dex).codehash, address(0)
+            address(dex),
+            MockRouterDex.swap.selector,
+            true,
+            false,
+            NO_WORD,
+            NO_WORD,
+            address(dex).codehash,
+            address(0)
         );
         router.setPin(
-            address(dex), MockRouterDex.sellForNative.selector, true, address(dex).codehash, address(0)
+            address(dex),
+            MockRouterDex.buyWithNative.selector,
+            true,
+            false,
+            NO_WORD,
+            NO_WORD,
+            address(dex).codehash,
+            address(0)
         );
-        router.setPin(address(dex), APPROVE_SELECTOR, true, address(dex).codehash, address(dex));
         router.setPin(
-            address(vault), MockRouterVault.deposit.selector, true, address(vault).codehash, address(0)
+            address(dex),
+            MockRouterDex.sellForNative.selector,
+            true,
+            false,
+            NO_WORD,
+            NO_WORD,
+            address(dex).codehash,
+            address(0)
         );
-        router.setPin(address(vault), APPROVE_SELECTOR, true, address(vault).codehash, address(vault));
-        router.setPin(address(weth), MockWeth.deposit.selector, true, address(weth).codehash, address(0));
-        router.setPin(address(weth), MockWeth.withdraw.selector, true, address(weth).codehash, address(0));
+        router.setPin(
+            address(dex), APPROVE_SELECTOR, true, false, NO_WORD, NO_WORD, address(dex).codehash, address(dex)
+        );
+        // The vault is the one target the fee-free door is open for, and both of its pins
+        // carry the bit: a deposit route is an approve plus a deposit, so half a permission
+        // would be no permission at all.
+        router.setPin(
+            address(vault),
+            MockRouterVault.deposit.selector,
+            true,
+            true,
+            NO_WORD,
+            NO_WORD,
+            address(vault).codehash,
+            address(0)
+        );
+        router.setPin(
+            address(vault),
+            APPROVE_SELECTOR,
+            true,
+            true,
+            NO_WORD,
+            NO_WORD,
+            address(vault).codehash,
+            address(vault)
+        );
+        router.setPin(
+            address(weth),
+            MockWeth.deposit.selector,
+            true,
+            false,
+            NO_WORD,
+            NO_WORD,
+            address(weth).codehash,
+            address(0)
+        );
+        router.setPin(
+            address(weth),
+            MockWeth.withdraw.selector,
+            true,
+            false,
+            NO_WORD,
+            NO_WORD,
+            address(weth).codehash,
+            address(0)
+        );
         router.setPin(
             address(messenger),
             MockTokenMessenger.depositForBurn.selector,
             true,
+            false,
+            CCTP_RECIPIENT_WORD,
+            CCTP_DOMAIN_WORD,
             address(messenger).codehash,
             address(0)
         );
         router.setPin(
-            address(messenger), APPROVE_SELECTOR, true, address(messenger).codehash, address(messenger)
+            address(messenger),
+            APPROVE_SELECTOR,
+            true,
+            false,
+            NO_WORD,
+            NO_WORD,
+            address(messenger).codehash,
+            address(messenger)
         );
         router.setPin(
             address(nativeBridge),
             MockNativeBridge.bridgeNative.selector,
             true,
+            false,
+            NATIVE_BRIDGE_RECIPIENT_WORD,
+            NATIVE_BRIDGE_DOMAIN_WORD,
             address(nativeBridge).codehash,
             address(0)
         );
@@ -150,6 +270,16 @@ abstract contract RouterFixture is RouterTestBase {
     /// @dev The CCTP call pair exactly as `lib/router/cctp.ts` builds it: an exact-amount
     ///      approval to the messenger, then `depositForBurn` for the same amount.
     function _approveAndBurn(uint256 amount) internal view returns (DeSpellRouter.Call[] memory calls) {
+        return _approveAndBurnTo(amount, DESTINATION_DOMAIN, RECIPIENT);
+    }
+
+    /// @dev The same pair with the two bound arguments spelled out, so a test can send a
+    ///      destination or a mint recipient that disagrees with what `BridgeSpec` announces.
+    function _approveAndBurnTo(uint256 amount, uint32 domain, address mintRecipient)
+        internal
+        view
+        returns (DeSpellRouter.Call[] memory calls)
+    {
         calls = new DeSpellRouter.Call[](2);
         calls[0] = DeSpellRouter.Call({
             target: address(tokenIn),
@@ -163,8 +293,8 @@ abstract contract RouterFixture is RouterTestBase {
                 MockTokenMessenger.depositForBurn,
                 (
                     amount,
-                    DESTINATION_DOMAIN,
-                    bytes32(uint256(uint160(RECIPIENT))),
+                    domain,
+                    bytes32(uint256(uint160(mintRecipient))),
                     address(tokenIn),
                     NO_DESTINATION_CALLER,
                     0,
@@ -174,10 +304,26 @@ abstract contract RouterFixture is RouterTestBase {
         });
     }
 
-    function _bridgeTo(address target) internal pure returns (DeSpellRouter.BridgeSpec memory) {
+    /// @dev A bridge announcement for the CCTP domain. The recipient is part of the
+    ///      announcement now, because the router reads it back out of the bridge call's own
+    ///      calldata and refuses the route when the two disagree.
+    function _bridgeTo(address target, address recipient)
+        internal
+        pure
+        returns (DeSpellRouter.BridgeSpec memory)
+    {
+        return _bridgeSpec(DESTINATION_DOMAIN, target, recipient);
+    }
+
+    function _bridgeSpec(uint256 domainOrChainId, address target, address recipient)
+        internal
+        pure
+        returns (DeSpellRouter.BridgeSpec memory)
+    {
         return DeSpellRouter.BridgeSpec({
-            destinationDomainOrChainId: DESTINATION_DOMAIN,
-            bridgeTarget: target
+            destinationDomainOrChainId: domainOrChainId,
+            bridgeTarget: target,
+            recipient: recipient
         });
     }
 
@@ -211,13 +357,14 @@ abstract contract RouterFixture is RouterTestBase {
     function _assertRouterEmpty() internal view {
         assertEq(tokenIn.balanceOf(address(router)), 0, "router keeps input token");
         assertEq(tokenOut.balanceOf(address(router)), 0, "router keeps output token");
+        assertEq(stray.balanceOf(address(router)), 0, "router keeps the third token");
         assertEq(vault.balanceOf(address(router)), 0, "router keeps vault shares");
         assertEq(weth.balanceOf(address(router)), 0, "router keeps wrapped native");
         assertEq(address(router).balance, 0, "router keeps native");
     }
 }
 
-/// @notice Unit and fuzz coverage for the swap and deposit paths.
+/// @notice Unit and fuzz coverage for the swap, deposit and bridge paths.
 contract DeSpellRouterTest is RouterFixture {
     function setUp() public {
         _deployFixture();
@@ -325,22 +472,10 @@ contract DeSpellRouterTest is RouterFixture {
     function test_deposit_takesNoFee() public {
         uint256 amount = 500e18;
 
-        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](2);
-        calls[0] = DeSpellRouter.Call({
-            target: address(tokenIn),
-            value: 0,
-            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(vault), amount)
-        });
-        calls[1] = DeSpellRouter.Call({
-            target: address(vault),
-            value: 0,
-            data: abi.encodeWithSelector(MockRouterVault.deposit.selector, amount, address(router))
-        });
-
         vm.startPrank(USER);
         tokenIn.approve(address(router), amount);
         uint256 shares =
-            router.deposit(_pull(address(tokenIn), amount), calls, _out(address(vault), amount));
+            router.deposit(_pull(address(tokenIn), amount), _approveAndDeposit(amount), _out(address(vault), amount));
         vm.stopPrank();
 
         assertEq(shares, amount, "shares minted");
@@ -369,6 +504,22 @@ contract DeSpellRouterTest is RouterFixture {
         assertEq(amountOut, routed, "wrapped amount");
         assertEq(weth.balanceOf(RECIPIENT), routed, "recipient wrapped native");
         _assertRouterEmpty();
+    }
+
+    /// @dev The vault route: an approve to the vault and the vault's own `deposit`. Both pins
+    ///      carry `allowedForDeposit`, so this is the one route the fee-free door accepts.
+    function _approveAndDeposit(uint256 amount) internal view returns (DeSpellRouter.Call[] memory calls) {
+        calls = new DeSpellRouter.Call[](2);
+        calls[0] = DeSpellRouter.Call({
+            target: address(tokenIn),
+            value: 0,
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(vault), amount)
+        });
+        calls[1] = DeSpellRouter.Call({
+            target: address(vault),
+            value: 0,
+            data: abi.encodeWithSelector(MockRouterVault.deposit.selector, amount, address(router))
+        });
     }
 
     // -- the fee -------------------------------------------------------------
@@ -471,6 +622,39 @@ contract DeSpellRouterTest is RouterFixture {
         vm.stopPrank();
     }
 
+    /**
+     * @notice A registered referrer whose share rounds down to nothing is not named in either
+     *         log. `Routed.referrer` and `FeePaid.referrer` mean "the address that was paid",
+     *         and an address that received zero was not paid. Audit finding on v1, item 6.
+     */
+    function test_swap_referrerWhoseShareRoundsToZeroIsNotNamed() public {
+        // 400 wei at the floor rate is a fee of exactly 1 wei, and 1 ppb of 1 wei is 0.
+        uint256 amount = 400;
+        uint256 fee = _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        uint256 routed = amount - fee;
+        assertEq(fee, 1, "the fee has to be the smallest one that exists");
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amount);
+        vm.expectEmit(true, true, true, true, address(router));
+        emit DeSpellRouter.FeePaid(address(tokenIn), fee, FEE_RECIPIENT, fee, address(0), 0);
+        vm.expectEmit(true, true, true, true, address(router));
+        emit DeSpellRouter.Routed(
+            USER, address(tokenIn), amount, address(tokenOut), routed, fee, address(0), 0
+        );
+        router.swap(
+            _pull(address(tokenIn), amount),
+            _approveAndSwap(routed),
+            _fee(0, REFERRER, 1),
+            _out(address(tokenOut), routed)
+        );
+        vm.stopPrank();
+
+        assertEq(tokenIn.balanceOf(REFERRER), 0, "a rounded down share was still paid");
+        assertEq(tokenIn.balanceOf(FEE_RECIPIENT), fee, "the whole fee did not stay with us");
+        _assertRouterEmpty();
+    }
+
     // -- the allowlist -------------------------------------------------------
 
     function test_swap_unpinnedTargetReverts() public {
@@ -499,7 +683,14 @@ contract DeSpellRouterTest is RouterFixture {
         MockPinTarget target = new MockPinTarget();
         vm.prank(OWNER);
         router.setPin(
-            address(target), MockPinTarget.ping.selector, true, address(target).codehash, address(0)
+            address(target),
+            MockPinTarget.ping.selector,
+            true,
+            false,
+            NO_WORD,
+            NO_WORD,
+            address(target).codehash,
+            address(0)
         );
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
@@ -526,7 +717,9 @@ contract DeSpellRouterTest is RouterFixture {
         MockPinTarget target = new MockPinTarget();
         bytes32 wrongHash = keccak256("not this code");
         vm.prank(OWNER);
-        router.setPin(address(target), MockPinTarget.ping.selector, true, wrongHash, address(0));
+        router.setPin(
+            address(target), MockPinTarget.ping.selector, true, false, NO_WORD, NO_WORD, wrongHash, address(0)
+        );
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
         calls[0] = DeSpellRouter.Call({
@@ -551,7 +744,9 @@ contract DeSpellRouterTest is RouterFixture {
     function test_swap_zeroCodeHashSkipsTheCheckForProxies() public {
         MockPinTarget target = new MockPinTarget();
         vm.prank(OWNER);
-        router.setPin(address(target), MockPinTarget.ping.selector, true, bytes32(0), address(0));
+        router.setPin(
+            address(target), MockPinTarget.ping.selector, true, false, NO_WORD, NO_WORD, bytes32(0), address(0)
+        );
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
         calls[0] = DeSpellRouter.Call({
@@ -575,7 +770,7 @@ contract DeSpellRouterTest is RouterFixture {
         calls[0] = DeSpellRouter.Call({
             target: address(tokenIn),
             value: 0,
-            data: abi.encodeWithSelector(APPROVE_SELECTOR, stranger, type(uint256).max)
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, stranger, uint256(1e18))
         });
 
         vm.startPrank(USER);
@@ -624,6 +819,94 @@ contract DeSpellRouterTest is RouterFixture {
         vm.stopPrank();
     }
 
+    /// @notice An unlimited allowance is never what a route step needs, so the router refuses
+    ///         to grant one at all. Audit finding on v1, item 4.
+    function test_swap_unboundedApproveReverts() public {
+        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
+        calls[0] = DeSpellRouter.Call({
+            target: address(tokenIn),
+            value: 0,
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(dex), type(uint256).max)
+        });
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), 1e18);
+        vm.expectRevert(abi.encodeWithSelector(DeSpellRouter.UnboundedApprove.selector, 0));
+        router.swap(
+            _pull(address(tokenIn), 1e18), calls, _fee(0, address(0), 0), _out(address(tokenOut), 0)
+        );
+        vm.stopPrank();
+    }
+
+    /// @notice The approve path does not review the token, but it does insist the token is a
+    ///         contract, so the path cannot be used as a machine for calling an arbitrary
+    ///         address with an arbitrary 4 byte selector.
+    function test_swap_approveToATargetWithoutCodeReverts() public {
+        address notAContract = address(0xE0A);
+        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
+        calls[0] = DeSpellRouter.Call({
+            target: notAContract,
+            value: 0,
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(dex), uint256(1e18))
+        });
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), 1e18);
+        vm.expectRevert(
+            abi.encodeWithSelector(DeSpellRouter.ApproveTargetHasNoCode.selector, 0, notAContract)
+        );
+        router.swap(
+            _pull(address(tokenIn), 1e18), calls, _fee(0, address(0), 0), _out(address(tokenOut), 0)
+        );
+        vm.stopPrank();
+    }
+
+    /**
+     * @notice Every allowance a route granted is back to 0 before the entry point returns,
+     *         including one on a token the final sweep never touches.
+     * @dev `stray` is neither the input nor the output of this route, so in v1 the allowance
+     *      it granted the DEX stayed behind forever with no owner power able to reach it.
+     *      Note that the route is allowed to approve `stray` at all only because an `approve`
+     *      pin is keyed by its SPENDER: the DEX is reviewed, the token is whatever the user
+     *      happens to hold. That is exactly why the reset is the only defence here.
+     */
+    function test_swap_everyAllowanceTheRouteGrantedIsBackToZero() public {
+        uint256 amount = 1_000e18;
+        uint256 fee = _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        uint256 routed = amount - fee;
+
+        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](3);
+        calls[0] = DeSpellRouter.Call({
+            target: address(stray),
+            value: 0,
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(dex), amount)
+        });
+        calls[1] = DeSpellRouter.Call({
+            target: address(tokenIn),
+            value: 0,
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(dex), routed)
+        });
+        calls[2] = DeSpellRouter.Call({
+            target: address(dex),
+            value: 0,
+            data: abi.encodeWithSelector(
+                MockRouterDex.swap.selector, address(tokenIn), routed, address(tokenOut)
+            )
+        });
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amount);
+        router.swap(
+            _pull(address(tokenIn), amount), calls, _fee(0, address(0), 0), _out(address(tokenOut), routed)
+        );
+        vm.stopPrank();
+
+        assertEq(stray.allowance(address(router), address(dex)), 0, "allowance on the third token survived");
+        assertEq(tokenIn.allowance(address(router), address(dex)), 0, "allowance on the input survived");
+        assertEq(tokenOut.balanceOf(RECIPIENT), routed, "the route did not run");
+        _assertRouterEmpty();
+    }
+
     function test_swap_selfCallReverts() public {
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
         calls[0] = DeSpellRouter.Call({
@@ -658,6 +941,137 @@ contract DeSpellRouterTest is RouterFixture {
     ///         This proves the stronger statement: the compiled router cannot emit the opcode.
     function test_runtimeCodeContainsNoDelegateCall() public view {
         _assertNoDelegateCall(address(router).code);
+    }
+
+    // -- the fee-free door ---------------------------------------------------
+
+    /**
+     * @notice `deposit` charges nothing, so it may only run pins whose `allowedForDeposit` bit
+     *         is set. The DEX's pins do not set it, so the DEX route is refused there while
+     *         the very same route through `swap` runs and pays the floor fee.
+     * @dev This is the 2026-09-11 audit's C3 finding, inverted into a test: in v1 this call
+     *      succeeded and handed the caller a free swap. The first pin the route touches is the
+     *      DEX's own `approve` pin, which is why that is the pair the error names.
+     */
+    function test_deposit_dexRouteIsRefusedWhileSwapStillRuns() public {
+        uint256 amount = 1_000e18;
+        uint256 fee = _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        uint256 routed = amount - fee;
+        DeSpellRouter.Call[] memory calls = _approveAndSwap(routed);
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amount);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.PinNotAllowedForDeposit.selector, address(dex), APPROVE_SELECTOR
+            )
+        );
+        router.deposit(_pull(address(tokenIn), amount), calls, _out(address(tokenOut), routed));
+
+        uint256 amountOut = router.swap(
+            _pull(address(tokenIn), amount), calls, _fee(0, address(0), 0), _out(address(tokenOut), routed)
+        );
+        vm.stopPrank();
+
+        assertEq(amountOut, routed, "the same route through swap did not produce the output");
+        assertEq(tokenIn.balanceOf(FEE_RECIPIENT), fee, "the swap path did not pay the floor fee");
+        assertEq(fee, _ceilFee(amount, router.SWAP_FLOOR_PPB()), "the fee was not the floor fee");
+        _assertRouterEmpty();
+    }
+
+    /// @notice Every call is checked against the deposit bit, not only the first one, so a
+    ///         route cannot be half deposit and half free swap.
+    function test_deposit_dexSwapSelectorIsRefusedEvenAfterAnAllowedApprove() public {
+        uint256 amount = 1_000e18;
+
+        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](2);
+        // The vault's approve pin does carry the deposit bit, so this step passes.
+        calls[0] = DeSpellRouter.Call({
+            target: address(tokenIn),
+            value: 0,
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(vault), amount)
+        });
+        calls[1] = DeSpellRouter.Call({
+            target: address(dex),
+            value: 0,
+            data: abi.encodeWithSelector(
+                MockRouterDex.swap.selector, address(tokenIn), amount, address(tokenOut)
+            )
+        });
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amount);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.PinNotAllowedForDeposit.selector, address(dex), MockRouterDex.swap.selector
+            )
+        );
+        router.deposit(_pull(address(tokenIn), amount), calls, _out(address(tokenOut), 0));
+        vm.stopPrank();
+    }
+
+    /// @notice A deposit route whose only fault is the spender it approves is refused too. The
+    ///         `approve` steps are pin checks like any other.
+    function test_deposit_approveToASpenderWithoutTheDepositBitReverts() public {
+        uint256 amount = 500e18;
+
+        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](2);
+        calls[0] = DeSpellRouter.Call({
+            target: address(tokenIn),
+            value: 0,
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(dex), amount)
+        });
+        // The vault leg is perfectly legal on the fee-free door. Only the approve is not.
+        calls[1] = DeSpellRouter.Call({
+            target: address(vault),
+            value: 0,
+            data: abi.encodeWithSelector(MockRouterVault.deposit.selector, amount, address(router))
+        });
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amount);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.PinNotAllowedForDeposit.selector, address(dex), APPROVE_SELECTOR
+            )
+        );
+        router.deposit(_pull(address(tokenIn), amount), calls, _out(address(vault), 0));
+        vm.stopPrank();
+    }
+
+    /// @notice Which pins the fee-free door accepts is an owner decision, one selector at a
+    ///         time, and taking the bit away closes the door again on the next route.
+    function test_deposit_ownerCanCloseTheVaultDoorAgain() public {
+        uint256 amount = 500e18;
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amount * 2);
+        router.deposit(_pull(address(tokenIn), amount), _approveAndDeposit(amount), _out(address(vault), amount));
+        vm.stopPrank();
+        assertEq(vault.balanceOf(RECIPIENT), amount, "the vault route did not run while the door was open");
+
+        vm.prank(OWNER);
+        router.setPin(
+            address(vault),
+            MockRouterVault.deposit.selector,
+            true,
+            false,
+            NO_WORD,
+            NO_WORD,
+            address(vault).codehash,
+            address(0)
+        );
+
+        vm.prank(USER);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.PinNotAllowedForDeposit.selector,
+                address(vault),
+                MockRouterVault.deposit.selector
+            )
+        );
+        router.deposit(_pull(address(tokenIn), amount), _approveAndDeposit(amount), _out(address(vault), 0));
+        _assertRouterEmpty();
     }
 
     // -- the output guarantee ------------------------------------------------
@@ -696,6 +1110,24 @@ contract DeSpellRouterTest is RouterFixture {
             _fee(0, address(0), 0),
             _out(address(tokenIn), 0)
         );
+        vm.stopPrank();
+    }
+
+    /// @notice Output "sent" to the router is not sent, it is stranded, and the next route
+    ///         sweeps it to whoever ran that one. Audit finding on v1, item 5.
+    function test_swap_recipientCannotBeTheRouterItself() public {
+        DeSpellRouter.OutSpec memory out = DeSpellRouter.OutSpec({
+            token: address(tokenOut),
+            recipient: address(router),
+            minAmount: 0,
+            baselineAmount: 0,
+            surplusSharePpb: 0
+        });
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), 1e18);
+        vm.expectRevert(DeSpellRouter.SelfRecipientForbidden.selector);
+        router.swap(_pull(address(tokenIn), 1e18), _approveAndSwap(1e18), _fee(0, address(0), 0), out);
         vm.stopPrank();
     }
 
@@ -847,7 +1279,16 @@ contract DeSpellRouterTest is RouterFixture {
         MockTaxedERC20 taxed = new MockTaxedERC20();
         MockPinTarget sink = new MockPinTarget();
         vm.prank(OWNER);
-        router.setPin(address(sink), MockPinTarget.ping.selector, true, address(sink).codehash, address(0));
+        router.setPin(
+            address(sink),
+            MockPinTarget.ping.selector,
+            true,
+            false,
+            NO_WORD,
+            NO_WORD,
+            address(sink).codehash,
+            address(0)
+        );
 
         uint256 amount = 1_000e18;
         uint256 arrived = amount - (amount * taxed.TAX_BPS()) / 10_000;
@@ -902,7 +1343,16 @@ contract DeSpellRouterTest is RouterFixture {
     function test_swap_reentrancyIsBlocked() public {
         MockReentrantDex evil = new MockReentrantDex();
         vm.prank(OWNER);
-        router.setPin(address(evil), MockReentrantDex.swap.selector, true, address(evil).codehash, address(0));
+        router.setPin(
+            address(evil),
+            MockReentrantDex.swap.selector,
+            true,
+            false,
+            NO_WORD,
+            NO_WORD,
+            address(evil).codehash,
+            address(0)
+        );
 
         DeSpellRouter.Call[] memory inner = new DeSpellRouter.Call[](1);
         inner[0] = DeSpellRouter.Call({
@@ -983,7 +1433,9 @@ contract DeSpellRouterTest is RouterFixture {
     function test_ownerPowersAreAllGated() public {
         vm.startPrank(USER);
         vm.expectRevert(DeSpellRouter.NotOwner.selector);
-        router.setPin(address(dex), bytes4(0x11223344), true, bytes32(0), address(0));
+        router.setPin(
+            address(dex), bytes4(0x11223344), true, false, NO_WORD, NO_WORD, bytes32(0), address(0)
+        );
         vm.expectRevert(DeSpellRouter.NotOwner.selector);
         router.setFeeRecipient(USER);
         vm.expectRevert(DeSpellRouter.NotOwner.selector);
@@ -992,7 +1444,64 @@ contract DeSpellRouterTest is RouterFixture {
         router.setGuardian(USER);
         vm.expectRevert(DeSpellRouter.NotOwner.selector);
         router.transferOwnership(USER);
+        // The second half of the handover is gated on the nomination rather than on the role,
+        // so it has its own error.
+        vm.expectRevert(DeSpellRouter.NotPendingOwner.selector);
+        router.acceptOwnership();
         vm.stopPrank();
+    }
+
+    /**
+     * @notice Ownership moves in two steps, so a mistyped address cannot end the owner role.
+     * @dev Audit finding on v1, item 7. One step would mean pins could never be added or
+     *      removed and the router could never be unpaused.
+     */
+    function test_transferOwnership_movesOnlyAfterTheNomineeAccepts() public {
+        vm.expectEmit(true, true, false, false, address(router));
+        emit DeSpellRouter.OwnershipTransferStarted(OWNER, NOMINEE);
+        vm.prank(OWNER);
+        router.transferOwnership(NOMINEE);
+
+        assertEq(router.owner(), OWNER, "nominating moved the role on its own");
+        assertEq(router.pendingOwner(), NOMINEE, "the nominee was not recorded");
+
+        vm.prank(USER);
+        vm.expectRevert(DeSpellRouter.NotPendingOwner.selector);
+        router.acceptOwnership();
+        assertEq(router.owner(), OWNER, "a stranger took the role");
+
+        vm.expectEmit(true, true, false, false, address(router));
+        emit DeSpellRouter.OwnershipTransferred(OWNER, NOMINEE);
+        vm.prank(NOMINEE);
+        router.acceptOwnership();
+
+        assertEq(router.owner(), NOMINEE, "the nominee did not take the role");
+        assertEq(router.pendingOwner(), address(0), "pendingOwner was not cleared");
+
+        // The previous owner is now a stranger, and the new one holds the powers.
+        vm.prank(OWNER);
+        vm.expectRevert(DeSpellRouter.NotOwner.selector);
+        router.setGuardian(OWNER);
+        vm.prank(NOMINEE);
+        router.setGuardian(GUARDIAN);
+        assertEq(router.guardian(), GUARDIAN, "the new owner could not use the role");
+    }
+
+    /// @notice Zero cancels a nomination that has not been accepted yet, which is safe here
+    ///         precisely because nominating is not transferring.
+    function test_transferOwnership_zeroCancelsAPendingHandover() public {
+        vm.startPrank(OWNER);
+        router.transferOwnership(NOMINEE);
+        assertEq(router.pendingOwner(), NOMINEE, "the nominee was not recorded");
+        router.transferOwnership(address(0));
+        vm.stopPrank();
+
+        assertEq(router.pendingOwner(), address(0), "the handover was not cancelled");
+
+        vm.prank(NOMINEE);
+        vm.expectRevert(DeSpellRouter.NotPendingOwner.selector);
+        router.acceptOwnership();
+        assertEq(router.owner(), OWNER, "the owner changed after a cancelled handover");
     }
 
     function test_setPin_keepsTheTwoRolesApart() public {
@@ -1003,7 +1512,9 @@ contract DeSpellRouterTest is RouterFixture {
                 DeSpellRouter.PinRoleMismatch.selector, address(dex), APPROVE_SELECTOR, address(0)
             )
         );
-        router.setPin(address(dex), APPROVE_SELECTOR, true, bytes32(0), address(0));
+        router.setPin(
+            address(dex), APPROVE_SELECTOR, true, false, NO_WORD, NO_WORD, bytes32(0), address(0)
+        );
 
         // A call target pin must not name one.
         vm.expectRevert(
@@ -1014,17 +1525,141 @@ contract DeSpellRouterTest is RouterFixture {
                 address(dex)
             )
         );
-        router.setPin(address(dex), MockRouterDex.swap.selector, true, bytes32(0), address(dex));
+        router.setPin(
+            address(dex),
+            MockRouterDex.swap.selector,
+            true,
+            false,
+            NO_WORD,
+            NO_WORD,
+            bytes32(0),
+            address(dex)
+        );
 
         // The router cannot pin itself.
         vm.expectRevert(DeSpellRouter.SelfPinForbidden.selector);
-        router.setPin(address(router), MockPinTarget.ping.selector, true, bytes32(0), address(0));
+        router.setPin(
+            address(router),
+            MockPinTarget.ping.selector,
+            true,
+            false,
+            NO_WORD,
+            NO_WORD,
+            bytes32(0),
+            address(0)
+        );
+        vm.stopPrank();
+    }
+
+    /**
+     * @notice `transfer` and `transferFrom` are never pinnable, so one owner mistake cannot
+     *         turn every standing allowance into a drain. Audit finding on v1, item 3.
+     */
+    function test_setPin_refusesTransferAndTransferFrom() public {
+        vm.startPrank(OWNER);
+        vm.expectRevert(
+            abi.encodeWithSelector(DeSpellRouter.PinSelectorForbidden.selector, TRANSFER_SELECTOR)
+        );
+        router.setPin(
+            address(tokenIn), TRANSFER_SELECTOR, true, false, NO_WORD, NO_WORD, bytes32(0), address(0)
+        );
+
+        vm.expectRevert(
+            abi.encodeWithSelector(DeSpellRouter.PinSelectorForbidden.selector, TRANSFER_FROM_SELECTOR)
+        );
+        router.setPin(
+            address(tokenIn), TRANSFER_FROM_SELECTOR, true, false, NO_WORD, NO_WORD, bytes32(0), address(0)
+        );
+
+        // Refusing them on the way out as well, so "allowed = false" is not a way in.
+        vm.expectRevert(
+            abi.encodeWithSelector(DeSpellRouter.PinSelectorForbidden.selector, TRANSFER_FROM_SELECTOR)
+        );
+        router.setPin(
+            address(tokenIn), TRANSFER_FROM_SELECTOR, false, false, NO_WORD, NO_WORD, bytes32(0), address(0)
+        );
+        vm.stopPrank();
+    }
+
+    /// @notice The same finding end to end: because the owner cannot pin `transferFrom`, a
+    ///         route that carries `token.transferFrom(victim, attacker, amount)` has nowhere
+    ///         to be allowed and the victim's standing allowance stays untouched.
+    function test_swap_transferFromOfAnotherUsersAllowanceIsImpossible() public {
+        address victim = address(0x5EED);
+        address attacker = address(0xBAD);
+        uint256 victimBalance = 5_000e18;
+
+        tokenIn.mint(victim, victimBalance);
+        vm.prank(victim);
+        tokenIn.approve(address(router), type(uint256).max);
+
+        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
+        calls[0] = DeSpellRouter.Call({
+            target: address(tokenIn),
+            value: 0,
+            data: abi.encodeWithSelector(TRANSFER_FROM_SELECTOR, victim, attacker, victimBalance)
+        });
+
+        vm.startPrank(attacker);
+        tokenIn.mint(attacker, 1e18);
+        tokenIn.approve(address(router), 1e18);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.TargetNotPinned.selector, address(tokenIn), TRANSFER_FROM_SELECTOR
+            )
+        );
+        router.swap(
+            _pull(address(tokenIn), 1e18), calls, _fee(0, address(0), 0), _out(address(tokenOut), 0)
+        );
+        vm.stopPrank();
+
+        assertEq(tokenIn.balanceOf(victim), victimBalance, "the victim lost tokens");
+        assertEq(tokenIn.balanceOf(attacker), 1e18, "the attacker gained tokens");
+    }
+
+    function test_setPin_argumentWordRules() public {
+        MockPinTarget target = new MockPinTarget();
+        vm.startPrank(OWNER);
+
+        // An approve pin has no recipient and no destination, so it may not claim one.
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.PinArgumentWordsForbidden.selector, address(dex), APPROVE_SELECTOR
+            )
+        );
+        router.setPin(address(dex), APPROVE_SELECTOR, true, false, 0, NO_WORD, bytes32(0), address(dex));
+
+        // A word index has to be a real word.
+        uint8 tooHigh = router.MAX_ARGUMENT_WORD() + 1;
+        vm.expectRevert(abi.encodeWithSelector(DeSpellRouter.ArgumentWordOutOfRange.selector, tooHigh));
+        router.setPin(
+            address(target), MockPinTarget.ping.selector, true, false, tooHigh, NO_WORD, bytes32(0), address(0)
+        );
+        vm.expectRevert(abi.encodeWithSelector(DeSpellRouter.ArgumentWordOutOfRange.selector, tooHigh));
+        router.setPin(
+            address(target), MockPinTarget.ping.selector, true, false, NO_WORD, tooHigh, bytes32(0), address(0)
+        );
+
+        // The recipient and the destination cannot be the same word.
+        vm.expectRevert(abi.encodeWithSelector(DeSpellRouter.DuplicateArgumentWord.selector, uint8(3)));
+        router.setPin(
+            address(target), MockPinTarget.ping.selector, true, false, 3, 3, bytes32(0), address(0)
+        );
         vm.stopPrank();
     }
 
     function test_setPin_removalTakesEffect() public {
         vm.prank(OWNER);
-        router.setPin(address(dex), MockRouterDex.swap.selector, false, bytes32(0), address(0));
+        router.setPin(
+            address(dex),
+            MockRouterDex.swap.selector,
+            false,
+            false,
+            NO_WORD,
+            NO_WORD,
+            bytes32(0),
+            address(0)
+        );
 
         vm.startPrank(USER);
         tokenIn.approve(address(router), 1e18);
@@ -1041,6 +1676,19 @@ contract DeSpellRouterTest is RouterFixture {
         );
         vm.stopPrank();
     }
+}
+
+/**
+ * @notice The bridge path, plus the fuzz coverage for all three entry points.
+ * @dev Split out of `DeSpellRouterTest` only for compiled size: both contracts sit on the same
+ *      fixture and the bridge tests read as a continuation of it.
+ */
+contract DeSpellRouterBridgeTest is RouterFixture {
+    function setUp() public {
+        _deployFixture();
+        tokenIn.mint(USER, 1e30);
+        vm.deal(USER, 1e24);
+    }
 
     // -- bridge --------------------------------------------------------------
 
@@ -1053,13 +1701,21 @@ contract DeSpellRouterTest is RouterFixture {
         tokenIn.approve(address(router), amountIn);
         vm.expectEmit(true, true, true, true, address(router));
         emit DeSpellRouter.Bridged(
-            USER, address(tokenIn), amountIn, fee, address(0), DESTINATION_DOMAIN, address(messenger)
+            USER,
+            address(tokenIn),
+            amountIn,
+            fee,
+            routed,
+            address(0),
+            DESTINATION_DOMAIN,
+            address(messenger),
+            RECIPIENT
         );
         uint256 bridged = router.bridge(
             _pull(address(tokenIn), amountIn),
             _approveAndBurn(routed),
             _fee(0, address(0), 0),
-            _bridgeTo(address(messenger))
+            _bridgeTo(address(messenger), RECIPIENT)
         );
         vm.stopPrank();
 
@@ -1089,7 +1745,7 @@ contract DeSpellRouterTest is RouterFixture {
             _pull(address(tokenIn), amountIn),
             _approveAndBurn(routed),
             _fee(0, address(0), 0),
-            _bridgeTo(address(messenger))
+            _bridgeTo(address(messenger), RECIPIENT)
         );
         vm.stopPrank();
 
@@ -1098,6 +1754,47 @@ contract DeSpellRouterTest is RouterFixture {
         assertEq(
             tokenIn.balanceOf(USER), startingBalance - amountIn + refund, "refund did not reach the sender"
         );
+        _assertRouterEmpty();
+    }
+
+    /**
+     * @notice `Bridged.amountBridged` is how much actually left, so it is strictly smaller than
+     *         `amountIn - fee` whenever the bridge handed part of the amount straight back.
+     * @dev Audit finding on v1, item 6: v1's log said what the caller asked for rather than
+     *      what happened.
+     */
+    function test_bridge_amountBridgedIsSmallerWhenTheMessengerRefunds() public {
+        messenger.setRefundBps(2_500);
+
+        uint256 amountIn = 1_000e18;
+        uint256 fee = _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - fee;
+        uint256 refund = (routed * 2_500) / 10_000;
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amountIn);
+        vm.expectEmit(true, true, true, true, address(router));
+        emit DeSpellRouter.Bridged(
+            USER,
+            address(tokenIn),
+            amountIn,
+            fee,
+            routed - refund,
+            address(0),
+            DESTINATION_DOMAIN,
+            address(messenger),
+            RECIPIENT
+        );
+        uint256 bridged = router.bridge(
+            _pull(address(tokenIn), amountIn),
+            _approveAndBurn(routed),
+            _fee(0, address(0), 0),
+            _bridgeTo(address(messenger), RECIPIENT)
+        );
+        vm.stopPrank();
+
+        assertEq(bridged, routed - refund, "return value did not match the log");
+        assertLt(bridged, amountIn - fee, "amountBridged did not fall below amountIn minus the fee");
         _assertRouterEmpty();
     }
 
@@ -1110,18 +1807,22 @@ contract DeSpellRouterTest is RouterFixture {
         calls[0] = DeSpellRouter.Call({
             target: address(nativeBridge),
             value: routed,
-            data: abi.encodeCall(MockNativeBridge.bridgeNative, (uint256(42_161), RECIPIENT))
+            data: abi.encodeCall(MockNativeBridge.bridgeNative, (DESTINATION_CHAIN_ID, RECIPIENT))
         });
 
         vm.deal(USER, amountIn);
         vm.prank(USER);
         uint256 bridged = router.bridge{value: amountIn}(
-            _pull(address(0), amountIn), calls, _fee(0, address(0), 0), _bridgeTo(address(nativeBridge))
+            _pull(address(0), amountIn),
+            calls,
+            _fee(0, address(0), 0),
+            _bridgeSpec(DESTINATION_CHAIN_ID, address(nativeBridge), RECIPIENT)
         );
 
         assertEq(bridged, routed, "bridged amount");
         assertEq(nativeBridge.sent(), routed, "bridge did not receive the native");
-        assertEq(nativeBridge.lastDestinationChainId(), 42_161, "destination chain id");
+        assertEq(nativeBridge.lastDestinationChainId(), DESTINATION_CHAIN_ID, "destination chain id");
+        assertEq(nativeBridge.lastRecipient(), RECIPIENT, "far side recipient");
         assertEq(FEE_RECIPIENT.balance, fee, "fee recipient");
         assertEq(USER.balance, 0, "sender kept native it should not have");
         _assertRouterEmpty();
@@ -1141,18 +1842,36 @@ contract DeSpellRouterTest is RouterFixture {
         calls[0] = DeSpellRouter.Call({
             target: address(nativeBridge),
             value: routed,
-            data: abi.encodeCall(MockNativeBridge.bridgeNative, (uint256(42_161), RECIPIENT))
+            data: abi.encodeCall(MockNativeBridge.bridgeNative, (DESTINATION_CHAIN_ID, RECIPIENT))
         });
 
         vm.deal(USER, amountIn);
         vm.prank(USER);
         uint256 bridged = router.bridge{value: amountIn}(
-            _pull(address(0), amountIn), calls, _fee(0, address(0), 0), _bridgeTo(address(nativeBridge))
+            _pull(address(0), amountIn),
+            calls,
+            _fee(0, address(0), 0),
+            _bridgeSpec(DESTINATION_CHAIN_ID, address(nativeBridge), RECIPIENT)
         );
 
         assertEq(bridged, routed - refund, "bridged amount ignored the refund");
         assertEq(USER.balance, refund, "native refund did not reach the sender");
         _assertRouterEmpty();
+    }
+
+    /// @notice The same two values sit in different words for a different bridge, which is why
+    ///         the descriptor lives in the pin. `bridgeNative` puts the destination in word 0
+    ///         and the recipient in word 1; CCTP puts them in 1 and 2.
+    function test_bridge_nativeBridgeUsesItsOwnWordLayout() public {
+        DeSpellRouter.Pin memory pin =
+            router.pinOf(address(nativeBridge), MockNativeBridge.bridgeNative.selector);
+        assertEq(pin.domainWord, NATIVE_BRIDGE_DOMAIN_WORD, "native bridge domain word");
+        assertEq(pin.recipientWord, NATIVE_BRIDGE_RECIPIENT_WORD, "native bridge recipient word");
+
+        DeSpellRouter.Pin memory cctp =
+            router.pinOf(address(messenger), MockTokenMessenger.depositForBurn.selector);
+        assertEq(cctp.domainWord, CCTP_DOMAIN_WORD, "cctp domain word");
+        assertEq(cctp.recipientWord, CCTP_RECIPIENT_WORD, "cctp recipient word");
     }
 
     function test_bridge_rateBelowFloorIsClampedUp() public {
@@ -1165,7 +1884,7 @@ contract DeSpellRouterTest is RouterFixture {
             _pull(address(tokenIn), amountIn),
             _approveAndBurn(amountIn - floorFee),
             _fee(1, address(0), 0),
-            _bridgeTo(address(messenger))
+            _bridgeTo(address(messenger), RECIPIENT)
         );
         vm.stopPrank();
 
@@ -1182,7 +1901,7 @@ contract DeSpellRouterTest is RouterFixture {
             _pull(address(tokenIn), amountIn),
             _approveAndBurn(amountIn),
             _fee(router.SWAP_FLOOR_PPB(), address(0), 0),
-            _bridgeTo(address(messenger))
+            _bridgeTo(address(messenger), RECIPIENT)
         );
         vm.stopPrank();
 
@@ -1202,7 +1921,7 @@ contract DeSpellRouterTest is RouterFixture {
             _pull(address(tokenIn), amountIn),
             _approveAndBurn(amountIn - fee),
             _fee(0, REFERRER, 400_000_000),
-            _bridgeTo(address(messenger))
+            _bridgeTo(address(messenger), RECIPIENT)
         );
         vm.stopPrank();
 
@@ -1224,10 +1943,146 @@ contract DeSpellRouterTest is RouterFixture {
             _pull(address(tokenIn), amountIn),
             _approveAndBurn(amountIn),
             _fee(0, address(0), 0),
-            _bridgeTo(address(dex))
+            _bridgeTo(address(dex), RECIPIENT)
         );
         vm.stopPrank();
     }
+
+    // -- bridge: the destination is bound to the calldata ---------------------
+
+    /**
+     * @notice A `BridgeSpec` recipient that is not the recipient in the bridge call's own
+     *         calldata is refused, so the address in the log is one this contract verified.
+     * @dev Audit finding on v1, item 2. In v1 `BridgeSpec` had no recipient at all and the
+     *      far side address was whatever the route assembler had put in the calldata.
+     */
+    function test_bridge_recipientMismatchReverts() public {
+        uint256 amountIn = 1_000e18;
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amountIn);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgeRecipientMismatch.selector, USER, uint256(uint160(RECIPIENT))
+            )
+        );
+        router.bridge(
+            _pull(address(tokenIn), amountIn),
+            _approveAndBurn(amountIn),
+            _fee(0, address(0), 0),
+            _bridgeTo(address(messenger), USER)
+        );
+        vm.stopPrank();
+    }
+
+    /// @notice The destination number is read back out of the same calldata and compared.
+    function test_bridge_domainMismatchReverts() public {
+        uint256 amountIn = 1_000e18;
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amountIn);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgeDomainMismatch.selector, uint256(9), uint256(DESTINATION_DOMAIN)
+            )
+        );
+        router.bridge(
+            _pull(address(tokenIn), amountIn),
+            _approveAndBurn(amountIn),
+            _fee(0, address(0), 0),
+            _bridgeSpec(9, address(messenger), RECIPIENT)
+        );
+        vm.stopPrank();
+    }
+
+    /// @notice A bridge whose pin declares no recipient word must be called with
+    ///         `recipient == address(0)`. Announcing one this contract cannot check would put
+    ///         an unverified address in the log, which is the thing the path avoids.
+    function test_bridge_recipientUnverifiableWhenThePinDeclaresNoWord() public {
+        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
+        calls[0] = DeSpellRouter.Call({
+            target: address(weth),
+            value: 0,
+            data: abi.encodeWithSelector(MockWeth.deposit.selector)
+        });
+
+        vm.prank(USER);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgeRecipientUnverifiable.selector, address(weth), MockWeth.deposit.selector
+            )
+        );
+        router.bridge(
+            _pull(address(tokenIn), 1e18), calls, _fee(0, address(0), 0), _bridgeTo(address(weth), RECIPIENT)
+        );
+    }
+
+    /// @notice The other half of the same rule: a pin that does declare a recipient word has
+    ///         to be given a real recipient to check against.
+    function test_bridge_zeroRecipientWhenThePinDeclaresOneReverts() public {
+        vm.prank(USER);
+        vm.expectRevert(DeSpellRouter.ZeroAddress.selector);
+        router.bridge(
+            _pull(address(tokenIn), 1e18),
+            _approveAndBurn(1e18),
+            _fee(0, address(0), 0),
+            _bridgeTo(address(messenger), address(0))
+        );
+    }
+
+    /// @notice Calldata too short to hold the word the pin points at fails closed rather than
+    ///         reading whatever happens to sit past the end of it.
+    function test_bridge_calldataTooShortForTheDeclaredWordReverts() public {
+        // Only word 0 is present, but the messenger's pin points at word 2 for the recipient,
+        // which starts at byte 4 + 2 * 32 and therefore needs 100 bytes.
+        bytes memory truncated =
+            abi.encodePacked(MockTokenMessenger.depositForBurn.selector, bytes32(uint256(1e18)));
+        assertEq(truncated.length, 36, "the truncated calldata is not the length this test assumes");
+
+        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
+        calls[0] = DeSpellRouter.Call({target: address(messenger), value: 0, data: truncated});
+
+        vm.prank(USER);
+        vm.expectRevert(
+            abi.encodeWithSelector(DeSpellRouter.BridgeArgumentMissing.selector, uint256(100), uint256(36))
+        );
+        router.bridge(
+            _pull(address(tokenIn), 1e18),
+            calls,
+            _fee(0, address(0), 0),
+            _bridgeTo(address(messenger), RECIPIENT)
+        );
+    }
+
+    /// @notice A recipient word compares against the address left-padded into 32 bytes, so an
+    ///         encoding with anything in the upper 12 bytes is a mismatch rather than a match.
+    function test_bridge_dirtyRecipientWordReverts() public {
+        uint256 dirtyWord = uint256(uint160(RECIPIENT)) | (uint256(1) << 200);
+        bytes memory dirty = abi.encodePacked(
+            MockTokenMessenger.depositForBurn.selector,
+            bytes32(uint256(1e18)),
+            bytes32(uint256(DESTINATION_DOMAIN)),
+            bytes32(dirtyWord),
+            bytes32(uint256(uint160(address(tokenIn)))),
+            bytes32(0),
+            bytes32(0),
+            bytes32(uint256(2000))
+        );
+
+        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
+        calls[0] = DeSpellRouter.Call({target: address(messenger), value: 0, data: dirty});
+
+        vm.prank(USER);
+        vm.expectRevert(
+            abi.encodeWithSelector(DeSpellRouter.BridgeRecipientMismatch.selector, RECIPIENT, dirtyWord)
+        );
+        router.bridge(
+            _pull(address(tokenIn), 1e18),
+            calls,
+            _fee(0, address(0), 0),
+            _bridgeTo(address(messenger), RECIPIENT)
+        );
+    }
+
+    // -- bridge: the rest of the guardrails ----------------------------------
 
     function test_bridge_zeroTargetReverts() public {
         vm.startPrank(USER);
@@ -1237,7 +2092,7 @@ contract DeSpellRouterTest is RouterFixture {
             _pull(address(tokenIn), 1e18),
             _approveAndBurn(1e18),
             _fee(0, address(0), 0),
-            _bridgeTo(address(0))
+            _bridgeTo(address(0), RECIPIENT)
         );
         vm.stopPrank();
     }
@@ -1259,7 +2114,10 @@ contract DeSpellRouterTest is RouterFixture {
             )
         );
         router.bridge(
-            _pull(address(tokenIn), 1e18), calls, _fee(0, address(0), 0), _bridgeTo(address(stranger))
+            _pull(address(tokenIn), 1e18),
+            calls,
+            _fee(0, address(0), 0),
+            _bridgeTo(address(stranger), RECIPIENT)
         );
         vm.stopPrank();
     }
@@ -1271,6 +2129,9 @@ contract DeSpellRouterTest is RouterFixture {
             address(stranger),
             MockTokenMessenger.depositForBurn.selector,
             true,
+            false,
+            CCTP_RECIPIENT_WORD,
+            CCTP_DOMAIN_WORD,
             address(stranger).codehash,
             address(0)
         );
@@ -1286,7 +2147,15 @@ contract DeSpellRouterTest is RouterFixture {
             value: 0,
             data: abi.encodeCall(
                 MockTokenMessenger.depositForBurn,
-                (1e18, DESTINATION_DOMAIN, bytes32(0), address(tokenIn), bytes32(0), 0, 2000)
+                (
+                    1e18,
+                    DESTINATION_DOMAIN,
+                    bytes32(uint256(uint160(RECIPIENT))),
+                    address(tokenIn),
+                    bytes32(0),
+                    0,
+                    2000
+                )
             )
         });
 
@@ -1298,7 +2167,10 @@ contract DeSpellRouterTest is RouterFixture {
             )
         );
         router.bridge(
-            _pull(address(tokenIn), 1e18), calls, _fee(0, address(0), 0), _bridgeTo(address(stranger))
+            _pull(address(tokenIn), 1e18),
+            calls,
+            _fee(0, address(0), 0),
+            _bridgeTo(address(stranger), RECIPIENT)
         );
         vm.stopPrank();
     }
@@ -1308,7 +2180,10 @@ contract DeSpellRouterTest is RouterFixture {
         vm.prank(USER);
         vm.expectRevert(DeSpellRouter.EmptyRoute.selector);
         router.bridge(
-            _pull(address(tokenIn), 1e18), calls, _fee(0, address(0), 0), _bridgeTo(address(messenger))
+            _pull(address(tokenIn), 1e18),
+            calls,
+            _fee(0, address(0), 0),
+            _bridgeTo(address(messenger), RECIPIENT)
         );
     }
 
@@ -1319,7 +2194,7 @@ contract DeSpellRouterTest is RouterFixture {
             _pull(address(tokenIn), 0),
             _approveAndBurn(0),
             _fee(0, address(0), 0),
-            _bridgeTo(address(messenger))
+            _bridgeTo(address(messenger), RECIPIENT)
         );
     }
 
@@ -1331,7 +2206,7 @@ contract DeSpellRouterTest is RouterFixture {
             _pull(address(0), 1 ether),
             _approveAndBurn(1 ether),
             _fee(0, address(0), 0),
-            _bridgeTo(address(messenger))
+            _bridgeTo(address(messenger), RECIPIENT)
         );
     }
 
@@ -1346,7 +2221,7 @@ contract DeSpellRouterTest is RouterFixture {
             _pull(address(tokenIn), 1e18),
             _approveAndBurn(1e18),
             _fee(0, address(0), 0),
-            _bridgeTo(address(messenger))
+            _bridgeTo(address(messenger), RECIPIENT)
         );
         vm.stopPrank();
     }
@@ -1354,7 +2229,16 @@ contract DeSpellRouterTest is RouterFixture {
     function test_bridge_reentrancyIsBlocked() public {
         MockReentrantDex evil = new MockReentrantDex();
         vm.prank(OWNER);
-        router.setPin(address(evil), MockReentrantDex.swap.selector, true, address(evil).codehash, address(0));
+        router.setPin(
+            address(evil),
+            MockReentrantDex.swap.selector,
+            true,
+            false,
+            NO_WORD,
+            NO_WORD,
+            address(evil).codehash,
+            address(0)
+        );
 
         DeSpellRouter.Call[] memory inner = new DeSpellRouter.Call[](1);
         inner[0] = DeSpellRouter.Call({
@@ -1362,7 +2246,15 @@ contract DeSpellRouterTest is RouterFixture {
             value: 0,
             data: abi.encodeCall(
                 MockTokenMessenger.depositForBurn,
-                (0, DESTINATION_DOMAIN, bytes32(0), address(tokenIn), bytes32(0), 0, 2000)
+                (
+                    0,
+                    DESTINATION_DOMAIN,
+                    bytes32(uint256(uint160(RECIPIENT))),
+                    address(tokenIn),
+                    bytes32(0),
+                    0,
+                    2000
+                )
             )
         });
         evil.arm(
@@ -1373,7 +2265,7 @@ contract DeSpellRouterTest is RouterFixture {
                     _pull(address(tokenIn), 1e18),
                     inner,
                     _fee(0, address(0), 0),
-                    _bridgeTo(address(messenger))
+                    _bridgeTo(address(messenger), RECIPIENT)
                 )
             )
         );
@@ -1397,16 +2289,16 @@ contract DeSpellRouterTest is RouterFixture {
             )
         );
         router.bridge(
-            _pull(address(tokenIn), 1e18), calls, _fee(0, address(0), 0), _bridgeTo(address(evil))
+            _pull(address(tokenIn), 1e18), calls, _fee(0, address(0), 0), _bridgeTo(address(evil), address(0))
         );
         vm.stopPrank();
     }
 
     function test_version_isTheStringInTheSalt() public view {
-        assertEq(router.VERSION(), "v1", "version string");
+        assertEq(router.VERSION(), "v1.1", "version string");
         assertEq(
             keccak256(abi.encodePacked("DeSpellRouter", router.VERSION())),
-            keccak256(abi.encodePacked("DeSpellRouter", "v1")),
+            keccak256(abi.encodePacked("DeSpellRouter", "v1.1")),
             "salt preimage"
         );
     }
@@ -1458,6 +2350,7 @@ contract DeSpellRouterTest is RouterFixture {
         assertEq(amountOut, routed, "output amount");
         assertGe(fee * PPB, amount * router.SWAP_FLOOR_PPB(), "effective rate fell below the floor");
         assertLe(tokenIn.balanceOf(REFERRER), fee, "referrer took more than the fee");
+        assertEq(tokenIn.allowance(address(router), address(dex)), 0, "allowance left behind");
         _assertRouterEmpty();
     }
 
@@ -1502,7 +2395,7 @@ contract DeSpellRouterTest is RouterFixture {
             _pull(address(tokenIn), amount),
             _approveAndBurn(routed),
             _fee(rate, address(0), 0),
-            _bridgeTo(address(messenger))
+            _bridgeTo(address(messenger), RECIPIENT)
         );
         vm.stopPrank();
 
@@ -1512,8 +2405,29 @@ contract DeSpellRouterTest is RouterFixture {
         _assertRouterEmpty();
     }
 
+    /// @notice Whatever the announced recipient is, it has to be the one in the calldata.
+    function testFuzz_bridgeRecipientIsAlwaysBoundToTheCallData(address announced) public {
+        vm.assume(announced != address(0) && announced != RECIPIENT);
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), 1e18);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgeRecipientMismatch.selector, announced, uint256(uint160(RECIPIENT))
+            )
+        );
+        router.bridge(
+            _pull(address(tokenIn), 1e18),
+            _approveAndBurn(1e18),
+            _fee(0, address(0), 0),
+            _bridgeTo(address(messenger), announced)
+        );
+        vm.stopPrank();
+    }
+
     function testFuzz_unpinnedTargetAlwaysReverts(address target, bytes4 selector) public {
         vm.assume(target != address(dex) && target != address(vault) && target != address(weth));
+        vm.assume(target != address(messenger) && target != address(nativeBridge));
         vm.assume(target != address(router) && target != address(tokenIn));
         vm.assume(selector != APPROVE_SELECTOR);
 
@@ -1528,6 +2442,24 @@ contract DeSpellRouterTest is RouterFixture {
         );
         vm.stopPrank();
     }
+
+    /// @notice `setPin` refuses the two selectors for every target and every flag combination.
+    function testFuzz_setPinNeverAcceptsTransferOrTransferFrom(address target, bool allowed) public {
+        vm.assume(target != address(0) && target != address(router));
+
+        vm.startPrank(OWNER);
+        vm.expectRevert(
+            abi.encodeWithSelector(DeSpellRouter.PinSelectorForbidden.selector, TRANSFER_SELECTOR)
+        );
+        router.setPin(target, TRANSFER_SELECTOR, allowed, allowed, NO_WORD, NO_WORD, bytes32(0), address(0));
+        vm.expectRevert(
+            abi.encodeWithSelector(DeSpellRouter.PinSelectorForbidden.selector, TRANSFER_FROM_SELECTOR)
+        );
+        router.setPin(
+            target, TRANSFER_FROM_SELECTOR, allowed, allowed, NO_WORD, NO_WORD, bytes32(0), address(0)
+        );
+        vm.stopPrank();
+    }
 }
 
 /**
@@ -1535,11 +2467,28 @@ contract DeSpellRouterTest is RouterFixture {
  * @dev Every call is wrapped in try/catch, so the handler itself never reverts and
  *      `fail_on_revert = true` stays meaningful: a revert that escapes this contract is a
  *      genuine bug, not a bounded input the fuzzer happened to pick.
+ *
+ *      This handler holds the router's OWNER role, handed over with the two-step transfer the
+ *      contract now has. The owner powers it is allowed to use are exactly four: the vault
+ *      pin's deposit bit, `pause`, `unpause` and `setReferrer`. It must never call
+ *      `setFeeRecipient`, because `invariant_feeSplitIsConserved` counts the fee token at one
+ *      fixed pair of addresses, and it must never re-pin the DEX with the deposit bit set,
+ *      because `invariant_feeNeverFallsBelowTheFloor` would then be broken by a route the
+ *      owner legitimately allowed instead of by the bug `handleDepositThroughDex` is watching
+ *      for. Those two powers are the load bearing assumptions of two invariants, so they stay
+ *      put for the whole run.
  */
 contract RouterHandler is StdUtils {
+    Vm internal constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    bytes4 internal constant APPROVE_SELECTOR = 0x095ea7b3;
+    uint8 internal constant NO_WORD = 0xff;
+    uint32 internal constant DESTINATION_DOMAIN = 6;
+
     DeSpellRouter internal immutable router;
     MockERC20 internal immutable tokenIn;
     MockERC20 internal immutable tokenOut;
+    MockERC20 internal immutable stray;
     MockRouterDex internal immutable dex;
     MockRouterVault internal immutable vault;
     MockTokenMessenger internal immutable messenger;
@@ -1548,13 +2497,32 @@ contract RouterHandler is StdUtils {
 
     uint256 public routed;
     uint256 public rejected;
+
+    /// @notice Input amount and fee of every route whose fee came out of an ERC-20, so the
+    ///         token side of the fee floor and the fee split can be checked against them.
     uint256 public volume;
     uint256 public feesPaid;
+
+    /// @notice The same two numbers for routes whose fee came out of native. The fee always
+    ///         comes out of the INPUT, so only a native-in route produces a native fee: a
+    ///         route that sells a token FOR native pays its fee in that token and belongs to
+    ///         `volume` and `feesPaid` above.
+    uint256 public nativeVolume;
+    uint256 public nativeFeesPaid;
+
+    /// @notice Counts routes that were accepted with `out.recipient` set to the router or to
+    ///         zero. Both are refused, so this has to stay 0 forever.
+    uint256 public illegalRecipientAccepted;
+
+    /// @notice The last fuzzed token a successful route approved, so the allowance invariant
+    ///         can look at it as well as at the three tokens it knows by name.
+    address public lastArbitraryApproveTarget;
 
     constructor(
         DeSpellRouter routerAddress,
         MockERC20 inputToken,
         MockERC20 outputToken,
+        MockERC20 thirdToken,
         MockRouterDex dexAddress,
         MockRouterVault vaultAddress,
         MockTokenMessenger messengerAddress,
@@ -1564,6 +2532,7 @@ contract RouterHandler is StdUtils {
         router = routerAddress;
         tokenIn = inputToken;
         tokenOut = outputToken;
+        stray = thirdToken;
         dex = dexAddress;
         vault = vaultAddress;
         messenger = messengerAddress;
@@ -1572,6 +2541,20 @@ contract RouterHandler is StdUtils {
     }
 
     receive() external payable {}
+
+    /**
+     * @notice Takes the owner role the test nominated this contract for.
+     * @dev Guarded rather than plain, because the invariant fuzzer calls every external
+     *      function on a targeted contract and a second `acceptOwnership` would revert
+     *      `NotPendingOwner` outside a try/catch, which `fail_on_revert = true` would report
+     *      as a failure.
+     */
+    function acceptOwnership() external {
+        if (router.pendingOwner() != address(this)) return;
+        router.acceptOwnership();
+    }
+
+    // -- routes --------------------------------------------------------------
 
     function handleSwap(uint96 amountSeed, uint32 rateSeed, uint32 shareSeed, bool withReferrer) external {
         uint256 amount = bound(amountSeed, 1, 1e24);
@@ -1584,23 +2567,9 @@ contract RouterHandler is StdUtils {
         tokenIn.mint(address(this), amount);
         tokenIn.approve(address(router), amount);
 
-        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](2);
-        calls[0] = DeSpellRouter.Call({
-            target: address(tokenIn),
-            value: 0,
-            data: abi.encodeWithSelector(0x095ea7b3, address(dex), amountToRoute)
-        });
-        calls[1] = DeSpellRouter.Call({
-            target: address(dex),
-            value: 0,
-            data: abi.encodeWithSelector(
-                MockRouterDex.swap.selector, address(tokenIn), amountToRoute, address(tokenOut)
-            )
-        });
-
         try router.swap(
             DeSpellRouter.Pull({token: address(tokenIn), amount: amount}),
-            calls,
+            _swapCalls(amountToRoute),
             DeSpellRouter.FeeSpec({
                 ratePpb: rate,
                 referrer: withReferrer ? referrer : address(0),
@@ -1622,6 +2591,10 @@ contract RouterHandler is StdUtils {
         }
     }
 
+    /// @notice The vault route through the fee-free door. It stays out of `volume` on purpose:
+    ///         a vault deposit is not a trade, the fee table gives it no rate, and counting it
+    ///         as volume would make the fee floor invariant fail on a route that is supposed
+    ///         to be free.
     function handleDeposit(uint96 amountSeed) external {
         uint256 amount = bound(amountSeed, 1, 1e24);
         tokenIn.mint(address(this), amount);
@@ -1631,7 +2604,7 @@ contract RouterHandler is StdUtils {
         calls[0] = DeSpellRouter.Call({
             target: address(tokenIn),
             value: 0,
-            data: abi.encodeWithSelector(0x095ea7b3, address(vault), amount)
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(vault), amount)
         });
         calls[1] = DeSpellRouter.Call({
             target: address(vault),
@@ -1651,6 +2624,41 @@ contract RouterHandler is StdUtils {
             })
         ) {
             routed += 1;
+        } catch {
+            rejected += 1;
+        }
+    }
+
+    /**
+     * @notice The C3 regression detector. Sends the ordinary DEX swap route through `deposit`,
+     *         the entry point whose fee rate is a constant zero.
+     * @dev In v1 this succeeded and handed the caller a free swap, which is what the
+     *      2026-09-11 audit found. Post-fix it always reverts `PinNotAllowedForDeposit` and
+     *      lands in `rejected`.
+     *
+     *      The success branch is the detector: it adds the amount to `volume` and adds nothing
+     *      to `feesPaid`, so the very first `invariant_feeNeverFallsBelowTheFloor` check after
+     *      a successful call fails. That is also the one place the deposit path is aggregated
+     *      into `volume` at all, which is why `handleDeposit` above must stay out of it.
+     */
+    function handleDepositThroughDex(uint96 amountSeed) external {
+        uint256 amount = bound(amountSeed, 1, 1e24);
+        tokenIn.mint(address(this), amount);
+        tokenIn.approve(address(router), amount);
+
+        try router.deposit(
+            DeSpellRouter.Pull({token: address(tokenIn), amount: amount}),
+            _swapCalls(amount),
+            DeSpellRouter.OutSpec({
+                token: address(tokenOut),
+                recipient: recipient,
+                minAmount: 0,
+                baselineAmount: amount,
+                surplusSharePpb: 0
+            })
+        ) {
+            routed += 1;
+            volume += amount;
         } catch {
             rejected += 1;
         }
@@ -1677,7 +2685,7 @@ contract RouterHandler is StdUtils {
         calls[0] = DeSpellRouter.Call({
             target: address(tokenIn),
             value: 0,
-            data: abi.encodeWithSelector(0x095ea7b3, address(messenger), amountToRoute)
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(messenger), amountToRoute)
         });
         calls[1] = DeSpellRouter.Call({
             target: address(messenger),
@@ -1686,7 +2694,7 @@ contract RouterHandler is StdUtils {
                 MockTokenMessenger.depositForBurn,
                 (
                     amountToRoute,
-                    uint32(6),
+                    DESTINATION_DOMAIN,
                     bytes32(uint256(uint160(recipient))),
                     address(tokenIn),
                     bytes32(0),
@@ -1700,7 +2708,11 @@ contract RouterHandler is StdUtils {
             DeSpellRouter.Pull({token: address(tokenIn), amount: amount}),
             calls,
             DeSpellRouter.FeeSpec({ratePpb: rate, referrer: referrer, referrerSharePpb: share}),
-            DeSpellRouter.BridgeSpec({destinationDomainOrChainId: 6, bridgeTarget: address(messenger)})
+            DeSpellRouter.BridgeSpec({
+                destinationDomainOrChainId: DESTINATION_DOMAIN,
+                bridgeTarget: address(messenger),
+                recipient: recipient
+            })
         ) {
             routed += 1;
             volume += amount;
@@ -1710,9 +2722,235 @@ contract RouterHandler is StdUtils {
         }
     }
 
-    /// @notice Random unreviewed calldata, to keep proving that the allowlist is the only way in.
+    /// @notice Native in, token out. The fee leaves as ETH at the fee recipient, which is why
+    ///         this is the only handler that feeds `nativeVolume` and `nativeFeesPaid`.
+    function handleSwapNativeIn(uint96 amountSeed) external {
+        uint256 amount = bound(amountSeed, 1, 1e18);
+        uint256 fee = router.quoteSwapFee(amount, 0);
+        uint256 amountToRoute = amount - fee;
+
+        vm.deal(address(this), address(this).balance + amount);
+
+        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
+        calls[0] = DeSpellRouter.Call({
+            target: address(dex),
+            value: amountToRoute,
+            data: abi.encodeWithSelector(MockRouterDex.buyWithNative.selector, address(tokenOut))
+        });
+
+        try router.swap{value: amount}(
+            DeSpellRouter.Pull({token: address(0), amount: amount}),
+            calls,
+            DeSpellRouter.FeeSpec({ratePpb: 0, referrer: address(0), referrerSharePpb: 0}),
+            DeSpellRouter.OutSpec({
+                token: address(tokenOut),
+                recipient: recipient,
+                minAmount: 0,
+                baselineAmount: amountToRoute,
+                surplusSharePpb: 0
+            })
+        ) {
+            routed += 1;
+            nativeVolume += amount;
+            nativeFeesPaid += fee;
+        } catch {
+            rejected += 1;
+        }
+    }
+
+    /// @notice Token in, native out. This is the leg that exercises `receive()` (the DEX pays
+    ///         the router in native while the route is running) and the native branch of
+    ///         `_sweep`. Its fee came out of the input token, so it counts as token volume.
+    function handleSwapNativeOut(uint96 amountSeed) external {
+        uint256 amount = bound(amountSeed, 1, 1e18);
+        uint256 fee = router.quoteSwapFee(amount, 0);
+        uint256 amountToRoute = amount - fee;
+
+        tokenIn.mint(address(this), amount);
+        tokenIn.approve(address(router), amount);
+
+        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](2);
+        calls[0] = DeSpellRouter.Call({
+            target: address(tokenIn),
+            value: 0,
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(dex), amountToRoute)
+        });
+        calls[1] = DeSpellRouter.Call({
+            target: address(dex),
+            value: 0,
+            data: abi.encodeWithSelector(
+                MockRouterDex.sellForNative.selector, address(tokenIn), amountToRoute
+            )
+        });
+
+        try router.swap(
+            DeSpellRouter.Pull({token: address(tokenIn), amount: amount}),
+            calls,
+            DeSpellRouter.FeeSpec({ratePpb: 0, referrer: address(0), referrerSharePpb: 0}),
+            DeSpellRouter.OutSpec({
+                token: address(0),
+                recipient: recipient,
+                minAmount: 0,
+                baselineAmount: amountToRoute,
+                surplusSharePpb: 0
+            })
+        ) {
+            routed += 1;
+            volume += amount;
+            feesPaid += fee;
+        } catch {
+            rejected += 1;
+        }
+    }
+
+    /**
+     * @notice Donates to the router in both shapes it can be donated to, then runs an ordinary
+     *         swap so the donation leaves with the sweep.
+     * @dev The token donation is a plain mint straight into the router, and the native one is a
+     *      forced send, which is what `vm.deal` models: `receive()` never sees it, so it is the
+     *      one way native can be sitting there at the start of a route.
+     *
+     *      Whatever is still stranded afterwards is drained unconditionally. Without that, a
+     *      reverted swap would leave the donation behind and every later
+     *      `invariant_routerHoldsNothing` would fail for a reason that has nothing to do with
+     *      the router, which would turn a real assertion into noise.
+     */
+    function handleDonationThenSwap(uint96 amountSeed, uint96 donationSeed) external {
+        uint256 amount = bound(amountSeed, 1, 1e24);
+        uint256 donation = bound(donationSeed, 0, 1e21);
+        uint256 fee = router.quoteSwapFee(amount, 0);
+        uint256 amountToRoute = amount - fee;
+
+        tokenIn.mint(address(this), amount);
+        tokenIn.approve(address(router), amount);
+
+        tokenIn.mint(address(router), donation);
+        vm.deal(address(router), donation);
+
+        try router.swap(
+            DeSpellRouter.Pull({token: address(tokenIn), amount: amount}),
+            _swapCalls(amountToRoute),
+            DeSpellRouter.FeeSpec({ratePpb: 0, referrer: address(0), referrerSharePpb: 0}),
+            DeSpellRouter.OutSpec({
+                token: address(tokenOut),
+                recipient: recipient,
+                minAmount: 0,
+                baselineAmount: amountToRoute,
+                surplusSharePpb: 0
+            })
+        ) {
+            routed += 1;
+            volume += amount;
+            feesPaid += fee;
+        } catch {
+            rejected += 1;
+        }
+
+        uint256 stranded = tokenIn.balanceOf(address(router));
+        if (stranded != 0) {
+            vm.prank(address(router));
+            tokenIn.transfer(address(this), stranded);
+        }
+        if (address(router).balance != 0) vm.deal(address(router), 0);
+    }
+
+    /// @notice A swap whose output recipient is the router itself, or zero. Both are refused,
+    ///         so the success branch is a bug report rather than a path.
+    function handleRecipientManipulation(uint96 amountSeed, bool useRouter) external {
+        uint256 amount = bound(amountSeed, 1, 1e24);
+        uint256 fee = router.quoteSwapFee(amount, 0);
+
+        tokenIn.mint(address(this), amount);
+        tokenIn.approve(address(router), amount);
+
+        try router.swap(
+            DeSpellRouter.Pull({token: address(tokenIn), amount: amount}),
+            _swapCalls(amount - fee),
+            DeSpellRouter.FeeSpec({ratePpb: 0, referrer: address(0), referrerSharePpb: 0}),
+            DeSpellRouter.OutSpec({
+                token: address(tokenOut),
+                recipient: useRouter ? address(router) : address(0),
+                minAmount: 0,
+                baselineAmount: 0,
+                surplusSharePpb: 0
+            })
+        ) {
+            illegalRecipientAccepted += 1;
+            routed += 1;
+            volume += amount;
+            feesPaid += fee;
+        } catch {
+            rejected += 1;
+        }
+    }
+
+    /**
+     * @notice A route that approves a fuzzed token to the DEX alongside the two it needs.
+     * @dev An `approve` pin is keyed by its SPENDER, so approving any token at all to the
+     *      reviewed DEX is allowed by design. A random address is almost always an EOA and
+     *      fails on `ApproveTargetHasNoCode`; whatever does succeed must leave no allowance
+     *      behind, which `invariant_noAllowanceSurvivesARoute` checks on `stray` and on
+     *      `lastArbitraryApproveTarget`.
+     */
+    function handleApproveArbitraryTarget(address target, uint96 amountSeed) external {
+        uint256 amount = bound(amountSeed, 1, 1e24);
+        uint256 fee = router.quoteSwapFee(amount, 0);
+        uint256 amountToRoute = amount - fee;
+
+        tokenIn.mint(address(this), amount);
+        tokenIn.approve(address(router), amount);
+
+        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](4);
+        calls[0] = DeSpellRouter.Call({
+            target: target,
+            value: 0,
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(dex), amount)
+        });
+        calls[1] = DeSpellRouter.Call({
+            target: address(stray),
+            value: 0,
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(dex), amount)
+        });
+        calls[2] = DeSpellRouter.Call({
+            target: address(tokenIn),
+            value: 0,
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(dex), amountToRoute)
+        });
+        calls[3] = DeSpellRouter.Call({
+            target: address(dex),
+            value: 0,
+            data: abi.encodeWithSelector(
+                MockRouterDex.swap.selector, address(tokenIn), amountToRoute, address(tokenOut)
+            )
+        });
+
+        try router.swap(
+            DeSpellRouter.Pull({token: address(tokenIn), amount: amount}),
+            calls,
+            DeSpellRouter.FeeSpec({ratePpb: 0, referrer: address(0), referrerSharePpb: 0}),
+            DeSpellRouter.OutSpec({
+                token: address(tokenOut),
+                recipient: recipient,
+                minAmount: 0,
+                baselineAmount: amountToRoute,
+                surplusSharePpb: 0
+            })
+        ) {
+            routed += 1;
+            volume += amount;
+            feesPaid += fee;
+            lastArbitraryApproveTarget = target;
+        } catch {
+            rejected += 1;
+        }
+    }
+
+    /// @notice Random unreviewed calldata, to keep proving that the allowlist is the only way
+    ///         in. A pinned pair that happens to take no arguments can genuinely succeed, so
+    ///         the success branch books the fee like any other route.
     function handleUnpinnedRoute(address target, bytes4 selector, uint96 amountSeed) external {
         uint256 amount = bound(amountSeed, 1, 1e24);
+        uint256 fee = router.quoteSwapFee(amount, 0);
         tokenIn.mint(address(this), amount);
         tokenIn.approve(address(router), amount);
 
@@ -1732,9 +2970,68 @@ contract RouterHandler is StdUtils {
             })
         ) {
             routed += 1;
+            volume += amount;
+            feesPaid += fee;
         } catch {
             rejected += 1;
         }
+    }
+
+    // -- owner powers --------------------------------------------------------
+
+    /// @notice Opens and closes the fee-free door on the vault's `deposit` pin. This is the
+    ///         only pin this handler ever writes: see the note on the contract above for why
+    ///         the DEX pins and the fee recipient have to stay where `_deployFixture` put them.
+    function handleOwnerTogglesVaultDepositRole(bool on) external {
+        try router.setPin(
+            address(vault),
+            MockRouterVault.deposit.selector,
+            true,
+            on,
+            NO_WORD,
+            NO_WORD,
+            address(vault).codehash,
+            address(0)
+        ) {} catch {
+            rejected += 1;
+        }
+    }
+
+    function handlePause() external {
+        try router.pause() {} catch {
+            rejected += 1;
+        }
+    }
+
+    function handleUnpause() external {
+        try router.unpause() {} catch {
+            rejected += 1;
+        }
+    }
+
+    function handleSetReferrer(bool registered) external {
+        try router.setReferrer(referrer, registered) {} catch {
+            rejected += 1;
+        }
+    }
+
+    // -- internals -----------------------------------------------------------
+
+    /// @dev The ordinary DEX route: approve the exact amount, then swap it.
+    function _swapCalls(uint256 amountToRoute) private view returns (DeSpellRouter.Call[] memory calls) {
+        calls = new DeSpellRouter.Call[](2);
+        calls[0] = DeSpellRouter.Call({
+            target: address(tokenIn),
+            value: 0,
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(dex), amountToRoute)
+        });
+        calls[1] = DeSpellRouter.Call({
+            target: address(dex),
+            value: 0,
+            data: abi.encodeWithSelector(
+                MockRouterDex.swap.selector, address(tokenIn), amountToRoute, address(tokenOut)
+            )
+        });
     }
 }
 
@@ -1744,16 +3041,32 @@ contract DeSpellRouterInvariantTest is RouterFixture {
 
     function setUp() public {
         _deployFixture();
-        handler = new RouterHandler(router, tokenIn, tokenOut, dex, vault, messenger, RECIPIENT, REFERRER);
+        handler = new RouterHandler(
+            router, tokenIn, tokenOut, stray, dex, vault, messenger, RECIPIENT, REFERRER
+        );
+
+        // The handler holds the owner role, so the invariants have to survive pins, the pause
+        // flag and the referrer registry moving underneath them. The handover uses the two step
+        // transfer the contract now has, which is also the only way to hand the role to a
+        // contract that has to call in to claim it.
+        vm.prank(OWNER);
+        router.transferOwnership(address(handler));
+        handler.acceptOwnership();
+        assertEq(router.owner(), address(handler), "the handler did not take the owner role");
+
         targetContract(address(handler));
     }
 
-    /// @notice "The router holds nothing between transactions."
+    /// @notice Security claim 1: "The router holds nothing between transactions." Every entry
+    ///         point ends by sweeping the output, the remaining input and any native out.
     function invariant_routerHoldsNothing() public view {
         _assertRouterEmpty();
     }
 
-    /// @notice "A caller cannot ask for a cheaper route than the hook would have allowed."
+    /// @notice Fee arithmetic, `FD9`: "a caller cannot ask for a cheaper route than the hook
+    ///         would have allowed", and security claim 6: the fee-free door only runs pins the
+    ///         owner opened it for. The second half is what `handleDepositThroughDex` attacks:
+    ///         a free swap through `deposit` grows `volume` without growing `feesPaid`.
     function invariant_feeNeverFallsBelowTheFloor() public view {
         assertGe(
             handler.feesPaid() * PPB,
@@ -1762,9 +3075,55 @@ contract DeSpellRouterInvariantTest is RouterFixture {
         );
     }
 
-    /// @notice "No standing allowance ever points at this contract."
-    function invariant_routerLeavesNoAllowanceBehindForItself() public view {
+    /// @notice The same sentence for routes whose input was native. The fee comes out of the
+    ///         input, so a native-in route pays its fee in ETH and is counted separately.
+    function invariant_nativeFeeNeverFallsBelowTheFloor() public view {
+        assertGe(
+            handler.nativeFeesPaid() * PPB,
+            handler.nativeVolume() * router.SWAP_FLOOR_PPB(),
+            "aggregate native fee fell below the floor"
+        );
+    }
+
+    /// @notice "The fee is a step inside the same transaction as the trade." Every native fee
+    ///         the handler booked actually arrived, and nothing else ever sends ETH here.
+    function invariant_nativeFeesAllArrived() public view {
+        assertEq(FEE_RECIPIENT.balance, handler.nativeFeesPaid(), "native fee did not arrive in full");
+    }
+
+    /**
+     * @notice Security claim 2: "No allowance survives a route, in either direction." Every
+     *         `approve` a route makes is recorded in transient storage and set back to 0 before
+     *         the entry point returns.
+     * @dev The v1 version of this invariant asserted only
+     *      `allowance(router, router) == 0`, which the router never writes, so it held whatever
+     *      the contract did. It is kept here as one line, alongside the nine pairs that can
+     *      actually be written: the three tokens the routes touch against the three spenders
+     *      they approve. `stray` is the one that matters, because it is neither the input nor
+     *      the output of any route and the final sweep therefore never covers it.
+     */
+    function invariant_noAllowanceSurvivesARoute() public view {
+        address[3] memory tokens = [address(tokenIn), address(tokenOut), address(stray)];
+        address[3] memory spenders = [address(dex), address(vault), address(messenger)];
+        for (uint256 i = 0; i < tokens.length; ++i) {
+            for (uint256 j = 0; j < spenders.length; ++j) {
+                assertEq(
+                    _allowanceOrZero(tokens[i], address(router), spenders[j]),
+                    0,
+                    "a route left an allowance behind"
+                );
+            }
+        }
         assertEq(tokenIn.allowance(address(router), address(router)), 0, "router approved itself");
+
+        address arbitrary = handler.lastArbitraryApproveTarget();
+        if (arbitrary != address(0)) {
+            assertEq(
+                _allowanceOrZero(arbitrary, address(router), address(dex)),
+                0,
+                "a route left an allowance behind on an unreviewed token"
+            );
+        }
     }
 
     /// @notice "The router only ever approves the exact amount a step needs." A bridge route
@@ -1778,13 +3137,22 @@ contract DeSpellRouterInvariantTest is RouterFixture {
         );
     }
 
-    /// @notice The fee recipient and the referrer between them received exactly the fees the
-    ///         handler paid, so the split never creates or destroys value.
+    /// @notice Security claim 5: "The owner cannot move funds." The fee recipient and the
+    ///         referrer between them received exactly the fees the handler paid, so the split
+    ///         never creates or destroys value no matter what the owner did in between.
     function invariant_feeSplitIsConserved() public view {
         assertEq(
             tokenIn.balanceOf(FEE_RECIPIENT) + tokenIn.balanceOf(REFERRER),
             handler.feesPaid(),
             "fee split lost or made money"
+        );
+    }
+
+    /// @notice Audit finding on v1, item 5: "`out.recipient` cannot be this contract." Zero is
+    ///         refused for the same reason, one step earlier.
+    function invariant_noRouteAcceptsAForbiddenRecipient() public view {
+        assertEq(
+            handler.illegalRecipientAccepted(), 0, "a route sent its output to the router or to zero"
         );
     }
 }
