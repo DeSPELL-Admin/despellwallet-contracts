@@ -4428,3 +4428,69 @@ contract DeSpellRouterInvariantTest is RouterFixture {
         );
     }
 }
+
+/**
+ * @notice The golden `layoutHash` vectors, asserted on the Solidity side.
+ * @dev A bridge pin stores `keccak256(abi.encode(LayoutWord[]))` and the route hands over the
+ *      list, so the hash TypeScript computes and the hash this contract computes have to be
+ *      the same number. If they are not, every bridge reverts, and it reverts **after** an
+ *      immutable contract is already deployed.
+ *
+ *      The shared source of truth is `tests/fixtures/router-layout-hash-vectors.json`. This
+ *      suite does not read it: `foundry.toml` sets `ffi = false` and `fs_permissions = []` on
+ *      purpose, and opening the filesystem to the test runner to prove a hash would be a poor
+ *      trade. Instead the literals below are the file's values, and
+ *      `tests/router-pins.test.ts` asserts that this source carries exactly the hashes the
+ *      fixture holds, so the two sides cannot drift apart silently.
+ */
+contract DeSpellRouterLayoutHashTest is RouterTestBase {
+    /// @dev `stargate-send-token-offset`.
+    bytes32 internal constant VECTOR_STARGATE =
+        0x0a6c23eaa18b6e98b3626a363a7f60a2abf28c560f61169225702d58d453c7bd;
+    /// @dev `two-words`.
+    bytes32 internal constant VECTOR_TWO_WORDS =
+        0xf63be956f2986bcffc54028a2b14679c425df850ae5ace0b0de5c2862a98cd47;
+    /// @dev `debridge-create-salted-order`.
+    bytes32 internal constant VECTOR_DEBRIDGE =
+        0x340890cc32ad48c9db0893d245d37edc4908dc78474473a963a0b1ccce8d0f2e;
+    /// @dev `sixteen-words`.
+    bytes32 internal constant VECTOR_SIXTEEN =
+        0xb3dcc50b7f3ff43cfd6552292ce64f696f73651af392a03bf3e26c294c4f3e88;
+    /// @dev `highest-word-and-value`.
+    bytes32 internal constant VECTOR_HIGHEST =
+        0x31f771154208245957e526eb9c5efdd944d4c6c78aeefca57d2e863a32de9e8b;
+
+    function test_layoutHashGoldenVectors() public pure {
+        DeSpellRouter.LayoutWord[] memory stargate = new DeSpellRouter.LayoutWord[](1);
+        stargate[0] = DeSpellRouter.LayoutWord({word: 0, value: 128});
+        assertEq(keccak256(abi.encode(stargate)), VECTOR_STARGATE, "stargate-send-token-offset");
+
+        DeSpellRouter.LayoutWord[] memory two = new DeSpellRouter.LayoutWord[](2);
+        two[0] = DeSpellRouter.LayoutWord({word: 0, value: 128});
+        two[1] = DeSpellRouter.LayoutWord({word: 4, value: 30_110});
+        assertEq(keccak256(abi.encode(two)), VECTOR_TWO_WORDS, "two-words");
+
+        DeSpellRouter.LayoutWord[] memory dln = new DeSpellRouter.LayoutWord[](7);
+        dln[0] = DeSpellRouter.LayoutWord({word: 0, value: 192});
+        dln[1] = DeSpellRouter.LayoutWord({word: 17, value: 20});
+        dln[2] = DeSpellRouter.LayoutWord({word: 19, value: 20});
+        dln[3] = DeSpellRouter.LayoutWord({
+            word: 20,
+            value: uint256(uint160(0x1111111111111111111111111111111111111111)) << 96
+        });
+        dln[4] = DeSpellRouter.LayoutWord({word: 23, value: 0});
+        dln[5] = DeSpellRouter.LayoutWord({word: 24, value: 0});
+        dln[6] = DeSpellRouter.LayoutWord({word: 25, value: 0});
+        assertEq(keccak256(abi.encode(dln)), VECTOR_DEBRIDGE, "debridge-create-salted-order");
+
+        DeSpellRouter.LayoutWord[] memory sixteen = new DeSpellRouter.LayoutWord[](16);
+        for (uint256 index = 0; index < 16; ++index) {
+            sixteen[index] = DeSpellRouter.LayoutWord({word: uint8(index), value: index * 7 + 1});
+        }
+        assertEq(keccak256(abi.encode(sixteen)), VECTOR_SIXTEEN, "sixteen-words");
+
+        DeSpellRouter.LayoutWord[] memory highest = new DeSpellRouter.LayoutWord[](1);
+        highest[0] = DeSpellRouter.LayoutWord({word: 31, value: type(uint256).max});
+        assertEq(keccak256(abi.encode(highest)), VECTOR_HIGHEST, "highest-word-and-value");
+    }
+}
