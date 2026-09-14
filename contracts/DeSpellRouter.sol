@@ -72,6 +72,34 @@ pragma solidity 0.8.28;
  *         with the money unchecked while the `Bridged` log still described the whole amount
  *         as having gone to the announced recipient (`BridgePinNotLast`).
  *
+ *      ## What changed in v1.2
+ *
+ *      v1.2 is what a second and a third bridge need. CCTP is the only bridge this router
+ *      has ever run, and CCTP is the easy case: it charges no native fee and every word of
+ *      `depositForBurn` is static. Stargate takes its LayerZero messaging fee as `msg.value`
+ *      and deBridge takes a fixed native fee the same way, and both put a dynamic tuple
+ *      first in their calldata. Neither could be routed through v1.1 at all. `VERSION` moves
+ *      to `v1.2`, so the salt and therefore the address move with it, and each chain calls
+ *      the fee hook's `setRouterTrusted(newRouter, true)` once more.
+ *
+ *     11. `bridge` accepts a native fee budget. `BridgeSpec` carries `nativeFeeBudget`, and
+ *         `msg.value` must equal the native input (zero for an ERC-20 pull) plus exactly
+ *         that number. `swap` and `deposit` are unchanged: they pass a budget of zero, which
+ *         is the two-line rule `_pull` has always enforced.
+ *     12. Native leaves through the last call or not at all. On the bridge path only the
+ *         last call may carry `value`, and only up to the budget plus, for a native pull,
+ *         the input that survived the fee. Whatever the bridge does not spend is swept back
+ *         to the caller by the sweep that was already there.
+ *     13. A bridge pin may assert its own canonical encoding. Solidity's calldata decoder
+ *         accepts a non-canonical offset, so for an entry point whose first argument is a
+ *         dynamic tuple the words this contract reads and the words the bridge decodes can
+ *         be different words. A pin now carries `layoutHash`, the route hands over the
+ *         `LayoutWord[]` it hashes to, and every named word is compared with the bytes that
+ *         are about to be sent. A selector with a fully static head keeps `bytes32(0)` and
+ *         is refused if a route hands it a list anyway, so CCTP's calldata and its `setPin`
+ *         call are byte for byte what they were.
+ *     14. `Bridged` says what the fee budget was and what the route actually spent of it.
+ *
  *      ## The security claim, stated so it can be checked
  *
  *      1. **The router holds nothing between transactions.** Every entry point ends by
@@ -112,7 +140,13 @@ pragma solidity 0.8.28;
  *         `bridge` anywhere but the last call. So every route step that can send funds to
  *         another chain is a step whose recipient and destination were compared with what
  *         `BridgeSpec` announced, which is what makes the `Bridged` log a verified statement
- *         about the whole route rather than about one call of it.
+ *         about the whole route rather than about one call of it. Since v1.2 the same is
+ *         true of native: on the bridge path only that last call may carry `value`, so a
+ *         messaging fee cannot be spent anywhere but on the bridge that was announced.
+ *      9. **A word number means what the reviewer meant only in a canonical encoding.** A
+ *         bridge pin whose entry point has a dynamic head carries `layoutHash`, and `bridge`
+ *         compares every word that assertion names with the bytes the route is sending, so
+ *         an offset pointed at a forged tail is refused before any balance moves.
  *      8. **A pin never points at an address without code.** The code hash check is optional
  *         for a proxy; the existence of code is not optional for anything.
  *
@@ -237,10 +271,16 @@ contract DeSpellRouter {
     ///         descriptor that points past word 31 is a mistake rather than a use case.
     uint8 public constant MAX_ARGUMENT_WORD = 31;
 
+    /// @notice The most calldata words one bridge pin's canonical-encoding assertion may
+    ///         name. An assertion states the head offsets of a reviewed entry point and the
+    ///         few static words behind them, so sixteen is far more than any bridge needs,
+    ///         and it bounds the one loop `bridge` runs over caller-supplied data.
+    uint256 public constant MAX_LAYOUT_WORDS = 16;
+
     /// @notice Version string that goes into the CREATE2 salt. Part of the deployed code so
     ///         an address can be asked what it is. `scripts/build-router.mjs` reads this
     ///         literal out of the source, so the salt cannot drift from the deployed code.
-    string public constant VERSION = "v1.1";
+    string public constant VERSION = "v1.2";
 
     /// @notice Transient slot holding the reentrancy flag.
     bytes32 internal constant REENTRANCY_SLOT = keccak256("despell.router.v1.reentrancy");
@@ -298,6 +338,19 @@ contract DeSpellRouter {
         uint32 surplusSharePpb;
     }
 
+    /// @notice One "this calldata word must hold this value" assertion.
+    /// @dev The router reads argument words by number, and a word number is only the argument
+    ///      the reviewer meant when the encoding is canonical. Solidity's calldata decoder
+    ///      does not require canonical offsets, so a dynamic head word can be pointed at a
+    ///      forged tail while the words the router reads still carry the announced values.
+    ///      An assertion list closes that: the pin commits to the hash of the list, `bridge`
+    ///      receives the list itself, and every named word is compared with the bytes the
+    ///      route is about to send. A bridge whose head is entirely static needs no list.
+    struct LayoutWord {
+        uint8 word;
+        uint256 value;
+    }
+
     /// @notice Where a bridge route is sending the money. This is the bridge path's stand-in
     ///         for `OutSpec`, and it deliberately asks for no output measurement: the output
     ///         arrives on another chain, so nothing this contract can read would be the
@@ -319,6 +372,8 @@ contract DeSpellRouter {
         uint256 destinationDomainOrChainId;
         address bridgeTarget;
         address recipient;
+        uint256 nativeFeeBudget;
+        LayoutWord[] layout;
     }
 
     /// @notice One entry of the allowlist.
@@ -357,6 +412,7 @@ contract DeSpellRouter {
         uint8 recipientWord;
         uint8 domainWord;
         bytes32 codeHash;
+        bytes32 layoutHash;
         address spender;
     }
 
@@ -420,7 +476,9 @@ contract DeSpellRouter {
         address referrer,
         uint256 destinationDomainOrChainId,
         address indexed bridgeTarget,
-        address recipient
+        address recipient,
+        uint256 nativeFeeBudget,
+        uint256 nativeSpent
     );
 
     /// @notice The fee split, emitted at the moment it is paid, before any routing.
@@ -452,6 +510,7 @@ contract DeSpellRouter {
         uint8 recipientWord,
         uint8 domainWord,
         bytes32 codeHash,
+        bytes32 layoutHash,
         address spender
     );
     event FeeRecipientSet(address indexed feeRecipient);
@@ -508,6 +567,12 @@ contract DeSpellRouter {
     error BridgeRecipientMismatch(address announced, uint256 inCallData);
     error BridgeRecipientUnverifiable(address target, bytes4 selector);
     error BridgeDomainMismatch(uint256 announced, uint256 inCallData);
+    error CallValueForbidden(uint256 index);
+    error CallValueAboveBudget(uint256 index, uint256 value, uint256 allowance);
+    error BridgeLayoutNotDeclared(address target, bytes4 selector);
+    error BridgeLayoutLengthInvalid(uint256 length);
+    error BridgeLayoutHashMismatch(bytes32 expected, bytes32 actual);
+    error BridgeLayoutWordMismatch(uint8 word, uint256 expected, uint256 actual);
 
     // -- Construction --------------------------------------------------------
 
@@ -654,25 +719,52 @@ contract DeSpellRouter {
             _checkBridgeArguments(lastIndex, calls[lastIndex], destination);
         }
 
-        uint256 pulled = _pull(pull);
+        uint256 pulled = _pull(pull, destination.nativeFeeBudget);
         (uint256 feeAmount, address paidReferrer) = _takeFee(
             pull.token, pulled, effectiveSwapRatePpb(fee.ratePpb), fee.referrer, fee.referrerSharePpb
         );
 
-        {
-            uint256 beforeCalls = _selfBalance(pull.token);
-            _execute(calls, Entry.Bridge);
-            uint256 afterCalls = _selfBalance(pull.token);
-            amountBridged = beforeCalls > afterCalls ? beforeCalls - afterCalls : 0;
-        }
+        // A native pull and its messaging fee are the same asset, so the allowance the last
+        // call may carry is the announced budget plus, when the input itself is native, the
+        // part of the input that is still here after the fee.
+        uint256 nativeSpent;
+        (amountBridged, nativeSpent) = _runBridgeCalls(
+            pull.token,
+            calls,
+            destination.nativeFeeBudget + (pull.token == NATIVE ? pulled - feeAmount : 0)
+        );
 
         _resetApprovals();
 
         // The input token is its own output here, so the sweep is `swap`'s sweep with the
-        // input named twice and the caller as the recipient: everything left goes back.
+        // input named twice and the caller as the recipient: everything left goes back. That
+        // is also what returns the unspent part of the native fee budget.
         _sweep(pull.token, pull.token, msg.sender);
 
-        _emitBridged(pull.token, pulled, feeAmount, amountBridged, paidReferrer, destination);
+        _emitBridged(pull.token, pulled, feeAmount, amountBridged, nativeSpent, paidReferrer, destination);
+    }
+
+    /// @dev Runs the route and measures both of the numbers the `Bridged` log carries, in its
+    ///      own frame so `bridge` does not have to hold four more locals across the call. The
+    ///      legacy code generator runs out of reachable stack slots otherwise, which is the
+    ///      same reason `_emitBridged` exists.
+    ///
+    ///      `amountBridged` is the input token's balance drop, and `nativeSpent` is the
+    ///      native balance drop. For an ERC-20 pull the second one is the messaging fee the
+    ///      bridge actually charged. For a native pull the input and the fee are the same
+    ///      asset, so the two numbers are equal and the contract does not pretend to have
+    ///      split something it cannot see.
+    function _runBridgeCalls(address token, Call[] calldata calls, uint256 valueAllowance)
+        private
+        returns (uint256 amountBridged, uint256 nativeSpent)
+    {
+        uint256 tokenBefore = _selfBalance(token);
+        uint256 nativeBefore = address(this).balance;
+        _execute(calls, Entry.Bridge, valueAllowance);
+        uint256 tokenAfter = _selfBalance(token);
+        uint256 nativeAfter = address(this).balance;
+        amountBridged = tokenBefore > tokenAfter ? tokenBefore - tokenAfter : 0;
+        nativeSpent = nativeBefore > nativeAfter ? nativeBefore - nativeAfter : 0;
     }
 
     /// @dev The `Bridged` log, moved into its own frame. Nine event fields plus everything
@@ -684,6 +776,7 @@ contract DeSpellRouter {
         uint256 amountIn,
         uint256 feeAmount,
         uint256 amountBridged,
+        uint256 nativeSpent,
         address paidReferrer,
         BridgeSpec calldata destination
     ) private {
@@ -696,7 +789,9 @@ contract DeSpellRouter {
             paidReferrer,
             destination.destinationDomainOrChainId,
             destination.bridgeTarget,
-            destination.recipient
+            destination.recipient,
+            destination.nativeFeeBudget,
+            nativeSpent
         );
     }
 
@@ -763,6 +858,12 @@ contract DeSpellRouter {
      * @param codeHash          Expected `target.codehash`, or `bytes32(0)` to skip the check
      *                          because the target is a proxy and its code hash guarantees
      *                          nothing.
+     * @param layoutHash        `keccak256(abi.encode(LayoutWord[]))` of the canonical
+     *                          encoding assertion this selector must satisfy, or
+     *                          `bytes32(0)` when its calldata head is entirely static and
+     *                          therefore has no offset to forge. `bridge` refuses a route
+     *                          that hands it a list this hash does not cover, and refuses a
+     *                          list at all when the hash is zero.
      * @param spender           `target` for an `approve` pin, zero otherwise.
      */
     function setPin(
@@ -773,6 +874,7 @@ contract DeSpellRouter {
         uint8 recipientWord,
         uint8 domainWord,
         bytes32 codeHash,
+        bytes32 layoutHash,
         address spender
     ) external onlyOwner {
         if (target == address(0)) revert ZeroAddress();
@@ -782,7 +884,10 @@ contract DeSpellRouter {
         }
         if (selector == SELECTOR_APPROVE) {
             if (spender != target) revert PinRoleMismatch(target, selector, spender);
-            if (recipientWord != NO_ARGUMENT_WORD || domainWord != NO_ARGUMENT_WORD) {
+            if (
+                recipientWord != NO_ARGUMENT_WORD || domainWord != NO_ARGUMENT_WORD
+                    || layoutHash != bytes32(0)
+            ) {
                 revert PinArgumentWordsForbidden(target, selector);
             }
         } else if (spender != address(0)) {
@@ -806,13 +911,23 @@ contract DeSpellRouter {
                 recipientWord: recipientWord,
                 domainWord: domainWord,
                 codeHash: codeHash,
+                layoutHash: layoutHash,
                 spender: spender
             });
         } else {
             delete pins[key];
         }
         emit PinSet(
-            key, target, selector, allowed, allowedForDeposit, recipientWord, domainWord, codeHash, spender
+            key,
+            target,
+            selector,
+            allowed,
+            allowedForDeposit,
+            recipientWord,
+            domainWord,
+            codeHash,
+            layoutHash,
+            spender
         );
     }
 
@@ -908,12 +1023,14 @@ contract DeSpellRouter {
         if (out.token == pull.token) revert SameTokenRoute(out.token);
         if (calls.length == 0) revert EmptyRoute();
 
-        uint256 pulled = _pull(pull);
+        // `swap` and `deposit` carry no native fee budget, so their pull is the same two
+        // lines it has always been and their route may attach native to any call it likes.
+        uint256 pulled = _pull(pull, 0);
         (uint256 feeAmount, address paidReferrer) =
             _takeFee(pull.token, pulled, ratePpb, referrer, referrerSharePpb);
 
         uint256 outBefore = _selfBalance(out.token);
-        _execute(calls, entry);
+        _execute(calls, entry, type(uint256).max);
         amountOut = _selfBalance(out.token) - outBefore;
 
         _resetApprovals();
@@ -927,13 +1044,22 @@ contract DeSpellRouter {
         emit Routed(msg.sender, pull.token, pulled, out.token, amountOut, feeAmount, paidReferrer, surplus);
     }
 
-    /// @dev Takes the input from the caller and returns what actually arrived.
-    function _pull(Pull calldata pull) private returns (uint256 received) {
+    /**
+     * @dev Takes the input from the caller and returns what actually arrived.
+     *
+     *      `nativeExtra` is the native a payable bridge call is allowed to spend on top of
+     *      the input. `swap` and `deposit` pass 0, which is the rule this contract has always
+     *      enforced: `msg.value` is either exactly the native input or exactly nothing. Only
+     *      `bridge` passes a budget, and it passes the one its `BridgeSpec` announced, so a
+     *      route can never bring in native the announcement did not name.
+     */
+    function _pull(Pull calldata pull, uint256 nativeExtra) private returns (uint256 received) {
         if (pull.token == NATIVE) {
-            if (msg.value != pull.amount) revert NativeValueMismatch(pull.amount, msg.value);
+            uint256 expected = pull.amount + nativeExtra;
+            if (msg.value != expected) revert NativeValueMismatch(expected, msg.value);
             return pull.amount;
         }
-        if (msg.value != 0) revert NativeValueMismatch(0, msg.value);
+        if (msg.value != nativeExtra) revert NativeValueMismatch(nativeExtra, msg.value);
 
         uint256 startingBalance = _erc20BalanceOf(pull.token, address(this));
         _safeTransferFrom(pull.token, msg.sender, address(this), pull.amount);
@@ -978,9 +1104,20 @@ contract DeSpellRouter {
      *      out of this chain that nothing compared against the announcement, while the
      *      `Bridged` log still described the whole amount as having gone where the last call
      *      said. Refusing that shape is what makes the log's claim true rather than probable.
+     *
+     *      **Native leaves through the last call or not at all.** On the bridge path a call
+     *      that carries `value` may only be the last one, and it may not carry more than
+     *      `valueAllowance`. The first half is the rule that works: without it an earlier
+     *      pinned call could spend the announced fee budget somewhere that is not the bridge,
+     *      and security claim 7 would be true of ERC-20 routes and false of native ones. The
+     *      ceiling is defence in depth, because `_pull` already bound the native this
+     *      contract holds and `_sweep` already returns what is left; what it adds is a
+     *      readable revert reason and a sentence that separates the input from the fee.
+     *      `swap` and `deposit` pass `type(uint256).max` and are not narrowed at all.
      */
-    function _execute(Call[] calldata calls, Entry entry) private {
+    function _execute(Call[] calldata calls, Entry entry, uint256 valueAllowance) private {
         uint256 length = calls.length;
+        bool bridging = entry == Entry.Bridge;
         for (uint256 index = 0; index < length; ++index) {
             Call calldata item = calls[index];
             if (item.target == address(this)) revert SelfCallForbidden(index);
@@ -995,6 +1132,13 @@ contract DeSpellRouter {
                 bool bridgePin = _checkPin(item.target, selector, entry);
                 if (bridgePin && index + 1 != length) {
                     revert BridgePinNotLast(index, item.target, selector);
+                }
+            }
+
+            if (bridging && item.value != 0) {
+                if (index + 1 != length) revert CallValueForbidden(index);
+                if (item.value > valueAllowance) {
+                    revert CallValueAboveBudget(index, item.value, valueAllowance);
                 }
             }
 
@@ -1121,6 +1265,11 @@ contract DeSpellRouter {
         Pin storage pin = pins[pinKey(last.target, selector)];
         if (!pin.allowed) revert TargetNotPinned(last.target, selector);
 
+        // The canonical encoding assertion runs first. Every word number below is only the
+        // argument the reviewer meant while the head offsets are the canonical ones, so a
+        // recipient that matches a forged layout is not a recipient this contract verified.
+        _checkBridgeLayout(last, destination.layout, pin.layoutHash, selector);
+
         uint8 recipientWord = pin.recipientWord;
         if (recipientWord == NO_ARGUMENT_WORD) {
             if (destination.recipient != address(0)) {
@@ -1139,6 +1288,49 @@ contract DeSpellRouter {
             uint256 announced = _argumentWord(last.data, domainWord);
             if (announced != destination.destinationDomainOrChainId) {
                 revert BridgeDomainMismatch(destination.destinationDomainOrChainId, announced);
+            }
+        }
+    }
+
+    /**
+     * @dev Checks the bridge call's calldata against the assertion list its pin committed to.
+     *
+     *      Solidity's calldata decoder accepts any in-range offset, canonical or not. So for
+     *      an entry point whose first argument is a dynamic tuple, a caller can point the head
+     *      word at a forged tail and leave the words this contract reads holding the announced
+     *      destination and recipient, while the bridge itself decodes entirely different ones.
+     *      Reading words by number is only sound once the offsets are pinned down, and that is
+     *      what this list does: the reviewer writes down which words must hold which values
+     *      (the canonical offsets first), the pin stores the hash of that list, and the route
+     *      hands the list over so every named word can be compared with the bytes it sends.
+     *
+     *      The hash rather than the list lives in the pin so that extending an assertion is a
+     *      pin change rather than a contract change. This contract is immutable and its
+     *      address comes from its code, so a new field in `Pin` would be a new address and a
+     *      fresh `setRouterTrusted` on every chain.
+     *
+     *      A selector whose whole head is static has no offset to forge, so its pin carries
+     *      `bytes32(0)` and a route that hands such a pin a list is refused rather than
+     *      quietly ignored: a list nothing compares is a claim nobody checked.
+     */
+    function _checkBridgeLayout(
+        Call calldata last,
+        LayoutWord[] calldata layout,
+        bytes32 expected,
+        bytes4 selector
+    ) private pure {
+        if (expected == bytes32(0)) {
+            if (layout.length != 0) revert BridgeLayoutNotDeclared(last.target, selector);
+            return;
+        }
+        uint256 length = layout.length;
+        if (length == 0 || length > MAX_LAYOUT_WORDS) revert BridgeLayoutLengthInvalid(length);
+        bytes32 actual = keccak256(abi.encode(layout));
+        if (actual != expected) revert BridgeLayoutHashMismatch(expected, actual);
+        for (uint256 index = 0; index < length; ++index) {
+            uint256 got = _argumentWord(last.data, layout[index].word);
+            if (got != layout[index].value) {
+                revert BridgeLayoutWordMismatch(layout[index].word, layout[index].value, got);
             }
         }
     }

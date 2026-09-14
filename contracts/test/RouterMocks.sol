@@ -349,3 +349,125 @@ contract MockPinTarget {
         touched += 2;
     }
 }
+
+/**
+ * @notice A Stargate shaped bridge: the first argument is a dynamic tuple, the messaging fee
+ *         arrives as `msg.value`, and the pool pulls the ERC-20 itself.
+ * @dev This is the shape the canonical-encoding assertion exists for. `sendToken`'s head is
+ *      four words (the `SendParam` offset, the two `MessagingFee` words and the refund
+ *      address), so the canonical offset is `0x80` and `dstEid`·`to` sit at words 4 and 5.
+ *      Point word 0 somewhere else and those two words stop meaning what the pin says they
+ *      mean, which is exactly what `layoutHash` is there to refuse.
+ *
+ *      `feeRefundBps` is the knob the budget tests turn: at 0 the pool keeps the whole
+ *      messaging fee, above 0 it hands part of it back to `refundAddress`, which is the
+ *      router, and the router's sweep has to return that to the caller.
+ */
+contract MockPayableTokenBridge {
+    struct SendParam {
+        uint32 dstEid;
+        bytes32 to;
+        uint256 amountLD;
+        uint256 minAmountLD;
+        bytes extraOptions;
+        bytes composeMsg;
+        bytes oftCmd;
+    }
+
+    struct MessagingFee {
+        uint256 nativeFee;
+        uint256 lzTokenFee;
+    }
+
+    address public immutable token;
+
+    uint256 public feeRefundBps;
+    uint256 public sent;
+    uint256 public nativeTaken;
+    uint256 public calls;
+    uint32 public lastDstEid;
+    bytes32 public lastTo;
+
+    error NativeRefundFailed();
+
+    constructor(address token_) {
+        token = token_;
+    }
+
+    function setFeeRefundBps(uint256 bps) external {
+        feeRefundBps = bps;
+    }
+
+    function sendToken(SendParam calldata sendParam, MessagingFee calldata, address refundAddress)
+        external
+        payable
+        returns (uint256 amountSentLD)
+    {
+        MockERC20(token).transferFrom(msg.sender, address(this), sendParam.amountLD);
+        amountSentLD = sendParam.amountLD;
+        sent += amountSentLD;
+        calls += 1;
+        lastDstEid = sendParam.dstEid;
+        lastTo = sendParam.to;
+
+        uint256 refund = (msg.value * feeRefundBps) / 10_000;
+        nativeTaken += msg.value - refund;
+        if (refund != 0) {
+            (bool ok,) = refundAddress.call{value: refund}("");
+            if (!ok) revert NativeRefundFailed();
+        }
+    }
+}
+
+/**
+ * @notice A deBridge DLN shaped order source: a dynamic tuple whose far-side recipient is a
+ *         `bytes` field rather than a word, plus a fixed native fee taken as `msg.value`.
+ * @dev The router cannot bind a `bytes` recipient through `recipientWord`, because that word
+ *      holds an offset rather than an address. What it can do is assert the words behind the
+ *      offset, and this mock exists so a test can prove that an assertion on the
+ *      `receiverDst` data word refuses an order addressed to someone else.
+ */
+contract MockOrderBridge {
+    struct OrderCreation {
+        address giveTokenAddress;
+        uint256 giveAmount;
+        bytes takeTokenAddress;
+        uint256 takeAmount;
+        uint256 takeChainId;
+        bytes receiverDst;
+        address givePatchAuthoritySrc;
+        bytes orderAuthorityAddressDst;
+        bytes allowedTakerDst;
+        bytes externalCall;
+        bytes allowedCancelBeneficiarySrc;
+    }
+
+    uint256 public fixedNativeFee;
+    uint256 public taken;
+    uint256 public nativeTaken;
+    uint256 public lastTakeChainId;
+    bytes public lastReceiverDst;
+
+    error NativeFeeMismatch();
+
+    function setFixedNativeFee(uint256 value) external {
+        fixedNativeFee = value;
+    }
+
+    function createSaltedOrder(
+        OrderCreation calldata order,
+        uint64,
+        bytes calldata,
+        uint32,
+        bytes calldata,
+        bytes calldata
+    ) external payable returns (bytes32 orderId) {
+        if (msg.value != fixedNativeFee) revert NativeFeeMismatch();
+        MockERC20(order.giveTokenAddress).transferFrom(msg.sender, address(this), order.giveAmount);
+        taken += order.giveAmount;
+        nativeTaken += msg.value;
+        lastTakeChainId = order.takeChainId;
+        lastReceiverDst = order.receiverDst;
+        orderId = keccak256(abi.encode(order.giveAmount, order.takeChainId, order.receiverDst));
+    }
+}

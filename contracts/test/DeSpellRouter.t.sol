@@ -12,6 +12,8 @@ import {
     MockFalseReturnERC20,
     MockNativeBridge,
     MockNativeRejector,
+    MockOrderBridge,
+    MockPayableTokenBridge,
     MockPinTarget,
     MockReentrantDex,
     MockRouterDex,
@@ -109,6 +111,8 @@ abstract contract RouterFixture is RouterTestBase {
     MockWeth internal weth;
     MockTokenMessenger internal messenger;
     MockNativeBridge internal nativeBridge;
+    MockPayableTokenBridge internal pool;
+    MockOrderBridge internal orderBridge;
 
     address internal constant OWNER = address(0xA11CE);
     address internal constant GUARDIAN = address(0x6A6D);
@@ -141,6 +145,36 @@ abstract contract RouterFixture is RouterTestBase {
     uint8 internal constant NATIVE_BRIDGE_DOMAIN_WORD = 0;
     uint8 internal constant NATIVE_BRIDGE_RECIPIENT_WORD = 1;
 
+    /// @dev `sendToken((uint32,bytes32,uint256,uint256,bytes,bytes,bytes),(uint256,uint256),address)`
+    ///      has a four word head, so the canonical `SendParam` offset is `0x80` and the two
+    ///      bound arguments sit immediately behind it. Every one of these numbers is only
+    ///      true while word 0 is canonical, which is what the pin's assertion enforces.
+    uint8 internal constant POOL_OFFSET_WORD = 0;
+    uint256 internal constant POOL_CANONICAL_OFFSET = 0x80;
+    uint8 internal constant POOL_DOMAIN_WORD = 4;
+    uint8 internal constant POOL_RECIPIENT_WORD = 5;
+
+    /// @dev LayerZero's endpoint id for Arbitrum One. Like the CCTP domain above, the router
+    ///      never interprets it; using a real one keeps the fixture readable.
+    uint32 internal constant DESTINATION_EID = 30_110;
+
+    /// @dev `createSaltedOrder((address,uint256,bytes,uint256,uint256,bytes,address,bytes,bytes,bytes,bytes),uint64,bytes,uint32,bytes,bytes)`
+    ///      has a six word head, so the canonical `OrderCreation` offset is `0xC0`, its own
+    ///      eleven head words run from 4 to 16, and its tail starts at word 17.
+    uint8 internal constant ORDER_OFFSET_WORD = 0;
+    uint256 internal constant ORDER_CANONICAL_OFFSET = 0xC0;
+    uint8 internal constant ORDER_CHAIN_WORD = 10;
+    uint8 internal constant ORDER_TAKE_TOKEN_LENGTH_WORD = 17;
+    uint8 internal constant ORDER_RECEIVER_LENGTH_WORD = 19;
+    uint8 internal constant ORDER_RECEIVER_DATA_WORD = 20;
+    uint8 internal constant ORDER_ALLOWED_TAKER_LENGTH_WORD = 23;
+    uint8 internal constant ORDER_EXTERNAL_CALL_LENGTH_WORD = 24;
+    uint8 internal constant ORDER_CANCEL_BENEFICIARY_LENGTH_WORD = 25;
+
+    /// @dev The fixed native fee the order source mock charges, standing in for deBridge's
+    ///      `globalFixedNativeFee()`.
+    uint256 internal constant ORDER_FIXED_NATIVE_FEE = 0.001 ether;
+
     function _deployFixture() internal {
         router = new DeSpellRouter(OWNER, FEE_RECIPIENT, GUARDIAN);
         tokenIn = new MockERC20();
@@ -151,6 +185,9 @@ abstract contract RouterFixture is RouterTestBase {
         weth = new MockWeth();
         messenger = new MockTokenMessenger();
         nativeBridge = new MockNativeBridge();
+        pool = new MockPayableTokenBridge(address(tokenIn));
+        orderBridge = new MockOrderBridge();
+        orderBridge.setFixedNativeFee(ORDER_FIXED_NATIVE_FEE);
 
         vm.startPrank(OWNER);
         // The DEX is pinned for the swap path only. Every one of its pins, the `approve` pin
@@ -165,6 +202,7 @@ abstract contract RouterFixture is RouterTestBase {
             NO_WORD,
             NO_WORD,
             address(dex).codehash,
+            bytes32(0),
             address(0)
         );
         router.setPin(
@@ -175,6 +213,7 @@ abstract contract RouterFixture is RouterTestBase {
             NO_WORD,
             NO_WORD,
             address(dex).codehash,
+            bytes32(0),
             address(0)
         );
         router.setPin(
@@ -185,10 +224,11 @@ abstract contract RouterFixture is RouterTestBase {
             NO_WORD,
             NO_WORD,
             address(dex).codehash,
+            bytes32(0),
             address(0)
         );
         router.setPin(
-            address(dex), APPROVE_SELECTOR, true, false, NO_WORD, NO_WORD, address(dex).codehash, address(dex)
+            address(dex), APPROVE_SELECTOR, true, false, NO_WORD, NO_WORD, address(dex).codehash, bytes32(0), address(dex)
         );
         // The vault is the one target the fee-free door is open for, and both of its pins
         // carry the bit: a deposit route is an approve plus a deposit, so half a permission
@@ -201,6 +241,7 @@ abstract contract RouterFixture is RouterTestBase {
             NO_WORD,
             NO_WORD,
             address(vault).codehash,
+            bytes32(0),
             address(0)
         );
         router.setPin(
@@ -211,6 +252,7 @@ abstract contract RouterFixture is RouterTestBase {
             NO_WORD,
             NO_WORD,
             address(vault).codehash,
+            bytes32(0),
             address(vault)
         );
         router.setPin(
@@ -221,6 +263,7 @@ abstract contract RouterFixture is RouterTestBase {
             NO_WORD,
             NO_WORD,
             address(weth).codehash,
+            bytes32(0),
             address(0)
         );
         router.setPin(
@@ -231,6 +274,7 @@ abstract contract RouterFixture is RouterTestBase {
             NO_WORD,
             NO_WORD,
             address(weth).codehash,
+            bytes32(0),
             address(0)
         );
         router.setPin(
@@ -241,6 +285,7 @@ abstract contract RouterFixture is RouterTestBase {
             CCTP_RECIPIENT_WORD,
             CCTP_DOMAIN_WORD,
             address(messenger).codehash,
+            bytes32(0),
             address(0)
         );
         router.setPin(
@@ -251,6 +296,7 @@ abstract contract RouterFixture is RouterTestBase {
             NO_WORD,
             NO_WORD,
             address(messenger).codehash,
+            bytes32(0),
             address(messenger)
         );
         router.setPin(
@@ -261,7 +307,56 @@ abstract contract RouterFixture is RouterTestBase {
             NATIVE_BRIDGE_RECIPIENT_WORD,
             NATIVE_BRIDGE_DOMAIN_WORD,
             address(nativeBridge).codehash,
+            bytes32(0),
             address(0)
+        );
+        router.setPin(
+            address(pool),
+            MockPayableTokenBridge.sendToken.selector,
+            true,
+            false,
+            POOL_RECIPIENT_WORD,
+            POOL_DOMAIN_WORD,
+            address(pool).codehash,
+            _layoutHash(_poolLayout()),
+            address(0)
+        );
+        router.setPin(
+            address(pool),
+            APPROVE_SELECTOR,
+            true,
+            false,
+            NO_WORD,
+            NO_WORD,
+            address(pool).codehash,
+            bytes32(0),
+            address(pool)
+        );
+        // The order source binds no recipient word: a DLN order carries its far-side address
+        // as `bytes`, and that word holds an offset rather than an address. `BridgeSpec`
+        // therefore announces `address(0)` and the assertion list is what speaks about the
+        // destination instead.
+        router.setPin(
+            address(orderBridge),
+            MockOrderBridge.createSaltedOrder.selector,
+            true,
+            false,
+            NO_WORD,
+            ORDER_CHAIN_WORD,
+            address(orderBridge).codehash,
+            _layoutHash(_orderLayout()),
+            address(0)
+        );
+        router.setPin(
+            address(orderBridge),
+            APPROVE_SELECTOR,
+            true,
+            false,
+            NO_WORD,
+            NO_WORD,
+            address(orderBridge).codehash,
+            bytes32(0),
+            address(orderBridge)
         );
         router.setReferrer(REFERRER, true);
         vm.stopPrank();
@@ -335,6 +430,100 @@ abstract contract RouterFixture is RouterTestBase {
         });
     }
 
+    /// @dev The Stargate shaped pair: an exact-amount approval to the pool, then `sendToken`
+    ///      carrying the messaging fee as `value`. `oftCmd` is empty, which is Taxi mode.
+    function _approveAndSend(uint256 amount, uint256 nativeFee)
+        internal
+        view
+        returns (DeSpellRouter.Call[] memory calls)
+    {
+        return _approveAndSendTo(amount, nativeFee, DESTINATION_EID, RECIPIENT);
+    }
+
+    function _approveAndSendTo(uint256 amount, uint256 nativeFee, uint32 eid, address to)
+        internal
+        view
+        returns (DeSpellRouter.Call[] memory calls)
+    {
+        calls = new DeSpellRouter.Call[](2);
+        calls[0] = DeSpellRouter.Call({
+            target: address(tokenIn),
+            value: 0,
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(pool), amount)
+        });
+        calls[1] = DeSpellRouter.Call({
+            target: address(pool),
+            value: nativeFee,
+            data: _sendTokenData(amount, eid, to)
+        });
+    }
+
+    function _sendTokenData(uint256 amount, uint32 eid, address to)
+        internal
+        view
+        returns (bytes memory)
+    {
+        return abi.encodeCall(
+            MockPayableTokenBridge.sendToken,
+            (
+                MockPayableTokenBridge.SendParam({
+                    dstEid: eid,
+                    to: bytes32(uint256(uint160(to))),
+                    amountLD: amount,
+                    minAmountLD: amount,
+                    extraOptions: "",
+                    composeMsg: "",
+                    oftCmd: ""
+                }),
+                MockPayableTokenBridge.MessagingFee({nativeFee: 0, lzTokenFee: 0}),
+                address(router)
+            )
+        );
+    }
+
+    /// @dev The deBridge shaped pair: an approval to the order source, then `createSaltedOrder`
+    ///      carrying the fixed native fee as `value`. `affiliateFee` is the empty byte string
+    ///      (`Q19` option 1) and every optional field of the order is empty as well.
+    function _approveAndOrder(uint256 amount, uint256 nativeFee, address receiverDst)
+        internal
+        view
+        returns (DeSpellRouter.Call[] memory calls)
+    {
+        calls = new DeSpellRouter.Call[](2);
+        calls[0] = DeSpellRouter.Call({
+            target: address(tokenIn),
+            value: 0,
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(orderBridge), amount)
+        });
+        calls[1] = DeSpellRouter.Call({
+            target: address(orderBridge),
+            value: nativeFee,
+            data: abi.encodeCall(
+                MockOrderBridge.createSaltedOrder,
+                (
+                    MockOrderBridge.OrderCreation({
+                        giveTokenAddress: address(tokenIn),
+                        giveAmount: amount,
+                        takeTokenAddress: abi.encodePacked(address(tokenOut)),
+                        takeAmount: amount,
+                        takeChainId: DESTINATION_CHAIN_ID,
+                        receiverDst: abi.encodePacked(receiverDst),
+                        givePatchAuthoritySrc: address(router),
+                        orderAuthorityAddressDst: abi.encodePacked(receiverDst),
+                        allowedTakerDst: "",
+                        externalCall: "",
+                        allowedCancelBeneficiarySrc: ""
+                    }),
+                    uint64(1),
+                    bytes(""),
+                    uint32(0),
+                    bytes(""),
+                    bytes("")
+                )
+            )
+        });
+    }
+
     /// @dev A pinned call that changes nothing, used as filler so a fuzzed route can be any
     ///      length. `deposit()` with no value moves no balance, and the pin declares no
     ///      argument word, so it is not a bridge pin.
@@ -362,11 +551,65 @@ abstract contract RouterFixture is RouterTestBase {
         pure
         returns (DeSpellRouter.BridgeSpec memory)
     {
+        return _bridgeSpec(domainOrChainId, target, recipient, 0, _noLayout());
+    }
+
+    /// @dev The same announcement with the two v1.2 fields spelled out: the native fee this
+    ///      route says it will spend, and the canonical encoding assertion its pin committed
+    ///      to. A bridge with no native fee and a fully static head passes 0 and an empty
+    ///      list, which is what every CCTP route in these tests does.
+    function _bridgeSpec(
+        uint256 domainOrChainId,
+        address target,
+        address recipient,
+        uint256 nativeFeeBudget,
+        DeSpellRouter.LayoutWord[] memory layout
+    ) internal pure returns (DeSpellRouter.BridgeSpec memory) {
         return DeSpellRouter.BridgeSpec({
             destinationDomainOrChainId: domainOrChainId,
             bridgeTarget: target,
-            recipient: recipient
+            recipient: recipient,
+            nativeFeeBudget: nativeFeeBudget,
+            layout: layout
         });
+    }
+
+    function _noLayout() internal pure returns (DeSpellRouter.LayoutWord[] memory) {
+        return new DeSpellRouter.LayoutWord[](0);
+    }
+
+    function _layoutWord(uint8 word, uint256 value)
+        internal
+        pure
+        returns (DeSpellRouter.LayoutWord memory)
+    {
+        return DeSpellRouter.LayoutWord({word: word, value: value});
+    }
+
+    /// @dev The pool's assertion: word 0 is the `SendParam` offset and it must be canonical.
+    function _poolLayout() internal pure returns (DeSpellRouter.LayoutWord[] memory layout) {
+        layout = new DeSpellRouter.LayoutWord[](1);
+        layout[0] = _layoutWord(POOL_OFFSET_WORD, POOL_CANONICAL_OFFSET);
+    }
+
+    /// @dev The order source's assertion. The far-side recipient of a DLN order is a `bytes`
+    ///      field, so `recipientWord` cannot reach it; what the list can do is name the two
+    ///      words behind the offset and close the three empty fields that would otherwise let
+    ///      an order carry an arbitrary destination call. Word numbers were measured from the
+    ///      encoding this fixture builds, not copied from a table.
+    function _orderLayout() internal pure returns (DeSpellRouter.LayoutWord[] memory layout) {
+        layout = new DeSpellRouter.LayoutWord[](7);
+        layout[0] = _layoutWord(ORDER_OFFSET_WORD, ORDER_CANONICAL_OFFSET);
+        layout[1] = _layoutWord(ORDER_TAKE_TOKEN_LENGTH_WORD, 20);
+        layout[2] = _layoutWord(ORDER_RECEIVER_LENGTH_WORD, 20);
+        layout[3] = _layoutWord(ORDER_RECEIVER_DATA_WORD, uint256(uint160(RECIPIENT)) << 96);
+        layout[4] = _layoutWord(ORDER_ALLOWED_TAKER_LENGTH_WORD, 0);
+        layout[5] = _layoutWord(ORDER_EXTERNAL_CALL_LENGTH_WORD, 0);
+        layout[6] = _layoutWord(ORDER_CANCEL_BENEFICIARY_LENGTH_WORD, 0);
+    }
+
+    function _layoutHash(DeSpellRouter.LayoutWord[] memory layout) internal pure returns (bytes32) {
+        return keccak256(abi.encode(layout));
     }
 
     function _fee(uint32 ratePpb, address referrer, uint32 sharePpb)
@@ -732,6 +975,7 @@ contract DeSpellRouterTest is RouterFixture {
             NO_WORD,
             NO_WORD,
             address(target).codehash,
+            bytes32(0),
             address(0)
         );
 
@@ -760,7 +1004,7 @@ contract DeSpellRouterTest is RouterFixture {
         bytes32 wrongHash = keccak256("not this code");
         vm.prank(OWNER);
         router.setPin(
-            address(target), MockPinTarget.ping.selector, true, false, NO_WORD, NO_WORD, wrongHash, address(0)
+            address(target), MockPinTarget.ping.selector, true, false, NO_WORD, NO_WORD, wrongHash, bytes32(0), address(0)
         );
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
@@ -787,7 +1031,7 @@ contract DeSpellRouterTest is RouterFixture {
         MockPinTarget target = new MockPinTarget();
         vm.prank(OWNER);
         router.setPin(
-            address(target), MockPinTarget.ping.selector, true, false, NO_WORD, NO_WORD, bytes32(0), address(0)
+            address(target), MockPinTarget.ping.selector, true, false, NO_WORD, NO_WORD, bytes32(0), bytes32(0), address(0)
         );
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
@@ -1101,6 +1345,7 @@ contract DeSpellRouterTest is RouterFixture {
             NO_WORD,
             NO_WORD,
             address(vault).codehash,
+            bytes32(0),
             address(0)
         );
 
@@ -1189,6 +1434,7 @@ contract DeSpellRouterTest is RouterFixture {
             CCTP_RECIPIENT_WORD,
             CCTP_DOMAIN_WORD,
             address(messenger).codehash,
+            bytes32(0),
             address(0)
         );
 
@@ -1416,6 +1662,7 @@ contract DeSpellRouterTest is RouterFixture {
             NO_WORD,
             NO_WORD,
             address(sink).codehash,
+            bytes32(0),
             address(0)
         );
 
@@ -1480,6 +1727,7 @@ contract DeSpellRouterTest is RouterFixture {
             NO_WORD,
             NO_WORD,
             address(evil).codehash,
+            bytes32(0),
             address(0)
         );
 
@@ -1563,7 +1811,7 @@ contract DeSpellRouterTest is RouterFixture {
         vm.startPrank(USER);
         vm.expectRevert(DeSpellRouter.NotOwner.selector);
         router.setPin(
-            address(dex), bytes4(0x11223344), true, false, NO_WORD, NO_WORD, bytes32(0), address(0)
+            address(dex), bytes4(0x11223344), true, false, NO_WORD, NO_WORD, bytes32(0), bytes32(0), address(0)
         );
         vm.expectRevert(DeSpellRouter.NotOwner.selector);
         router.setFeeRecipient(USER);
@@ -1642,7 +1890,7 @@ contract DeSpellRouterTest is RouterFixture {
             )
         );
         router.setPin(
-            address(dex), APPROVE_SELECTOR, true, false, NO_WORD, NO_WORD, bytes32(0), address(0)
+            address(dex), APPROVE_SELECTOR, true, false, NO_WORD, NO_WORD, bytes32(0), bytes32(0), address(0)
         );
 
         // A call target pin must not name one.
@@ -1662,6 +1910,7 @@ contract DeSpellRouterTest is RouterFixture {
             NO_WORD,
             NO_WORD,
             bytes32(0),
+            bytes32(0),
             address(dex)
         );
 
@@ -1674,6 +1923,7 @@ contract DeSpellRouterTest is RouterFixture {
             false,
             NO_WORD,
             NO_WORD,
+            bytes32(0),
             bytes32(0),
             address(0)
         );
@@ -1690,14 +1940,14 @@ contract DeSpellRouterTest is RouterFixture {
             abi.encodeWithSelector(DeSpellRouter.PinSelectorForbidden.selector, TRANSFER_SELECTOR)
         );
         router.setPin(
-            address(tokenIn), TRANSFER_SELECTOR, true, false, NO_WORD, NO_WORD, bytes32(0), address(0)
+            address(tokenIn), TRANSFER_SELECTOR, true, false, NO_WORD, NO_WORD, bytes32(0), bytes32(0), address(0)
         );
 
         vm.expectRevert(
             abi.encodeWithSelector(DeSpellRouter.PinSelectorForbidden.selector, TRANSFER_FROM_SELECTOR)
         );
         router.setPin(
-            address(tokenIn), TRANSFER_FROM_SELECTOR, true, false, NO_WORD, NO_WORD, bytes32(0), address(0)
+            address(tokenIn), TRANSFER_FROM_SELECTOR, true, false, NO_WORD, NO_WORD, bytes32(0), bytes32(0), address(0)
         );
 
         // Refusing them on the way out as well, so "allowed = false" is not a way in.
@@ -1705,7 +1955,7 @@ contract DeSpellRouterTest is RouterFixture {
             abi.encodeWithSelector(DeSpellRouter.PinSelectorForbidden.selector, TRANSFER_FROM_SELECTOR)
         );
         router.setPin(
-            address(tokenIn), TRANSFER_FROM_SELECTOR, false, false, NO_WORD, NO_WORD, bytes32(0), address(0)
+            address(tokenIn), TRANSFER_FROM_SELECTOR, false, false, NO_WORD, NO_WORD, bytes32(0), bytes32(0), address(0)
         );
         vm.stopPrank();
     }
@@ -1756,23 +2006,23 @@ contract DeSpellRouterTest is RouterFixture {
                 DeSpellRouter.PinArgumentWordsForbidden.selector, address(dex), APPROVE_SELECTOR
             )
         );
-        router.setPin(address(dex), APPROVE_SELECTOR, true, false, 0, NO_WORD, bytes32(0), address(dex));
+        router.setPin(address(dex), APPROVE_SELECTOR, true, false, 0, NO_WORD, bytes32(0), bytes32(0), address(dex));
 
         // A word index has to be a real word.
         uint8 tooHigh = router.MAX_ARGUMENT_WORD() + 1;
         vm.expectRevert(abi.encodeWithSelector(DeSpellRouter.ArgumentWordOutOfRange.selector, tooHigh));
         router.setPin(
-            address(target), MockPinTarget.ping.selector, true, false, tooHigh, NO_WORD, bytes32(0), address(0)
+            address(target), MockPinTarget.ping.selector, true, false, tooHigh, NO_WORD, bytes32(0), bytes32(0), address(0)
         );
         vm.expectRevert(abi.encodeWithSelector(DeSpellRouter.ArgumentWordOutOfRange.selector, tooHigh));
         router.setPin(
-            address(target), MockPinTarget.ping.selector, true, false, NO_WORD, tooHigh, bytes32(0), address(0)
+            address(target), MockPinTarget.ping.selector, true, false, NO_WORD, tooHigh, bytes32(0), bytes32(0), address(0)
         );
 
         // The recipient and the destination cannot be the same word.
         vm.expectRevert(abi.encodeWithSelector(DeSpellRouter.DuplicateArgumentWord.selector, uint8(3)));
         router.setPin(
-            address(target), MockPinTarget.ping.selector, true, false, 3, 3, bytes32(0), address(0)
+            address(target), MockPinTarget.ping.selector, true, false, 3, 3, bytes32(0), bytes32(0), address(0)
         );
         vm.stopPrank();
     }
@@ -1786,6 +2036,7 @@ contract DeSpellRouterTest is RouterFixture {
             false,
             NO_WORD,
             NO_WORD,
+            bytes32(0),
             bytes32(0),
             address(0)
         );
@@ -1838,7 +2089,9 @@ contract DeSpellRouterBridgeTest is RouterFixture {
             address(0),
             DESTINATION_DOMAIN,
             address(messenger),
-            RECIPIENT
+            RECIPIENT,
+            0,
+            0
         );
         uint256 bridged = router.bridge(
             _pull(address(tokenIn), amountIn),
@@ -1912,7 +2165,9 @@ contract DeSpellRouterBridgeTest is RouterFixture {
             address(0),
             DESTINATION_DOMAIN,
             address(messenger),
-            RECIPIENT
+            RECIPIENT,
+            0,
+            0
         );
         uint256 bridged = router.bridge(
             _pull(address(tokenIn), amountIn),
@@ -2262,6 +2517,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
             CCTP_RECIPIENT_WORD,
             CCTP_DOMAIN_WORD,
             address(stranger).codehash,
+            bytes32(0),
             address(0)
         );
 
@@ -2320,7 +2576,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
         assertEq(eoa.code.length, 0, "the target of this test is supposed to have no code");
 
         vm.prank(OWNER);
-        router.setPin(eoa, selector, true, false, NO_WORD, NO_WORD, bytes32(0), address(0));
+        router.setPin(eoa, selector, true, false, NO_WORD, NO_WORD, bytes32(0), bytes32(0), address(0));
 
         uint256 amount = 1_000e18;
         tokenIn.mint(USER, amount);
@@ -2453,6 +2709,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
             NO_WORD,
             NO_WORD,
             address(evil).codehash,
+            bytes32(0),
             address(0)
         );
 
@@ -2510,11 +2767,470 @@ contract DeSpellRouterBridgeTest is RouterFixture {
         vm.stopPrank();
     }
 
+    // -- v1.2: the native fee budget and the canonical encoding assertion ----
+
+    /// @notice A messaging fee arrives as `msg.value` on top of an ERC-20 pull, and the amount
+    ///         announced in `BridgeSpec` is exactly the amount that may arrive.
+    function test_bridgeAcceptsExactNativeFeeBudget() public {
+        uint256 amountIn = 1_000e18;
+        uint256 budget = 0.01 ether;
+        uint256 fee = _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - fee;
+        uint256 walletBefore = USER.balance;
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amountIn);
+        vm.expectEmit(true, true, true, true, address(router));
+        emit DeSpellRouter.Bridged(
+            USER,
+            address(tokenIn),
+            amountIn,
+            fee,
+            routed,
+            address(0),
+            DESTINATION_EID,
+            address(pool),
+            RECIPIENT,
+            budget,
+            budget
+        );
+        uint256 bridged = router.bridge{value: budget}(
+            _pull(address(tokenIn), amountIn),
+            _approveAndSend(routed, budget),
+            _fee(0, address(0), 0),
+            _bridgeSpec(DESTINATION_EID, address(pool), RECIPIENT, budget, _poolLayout())
+        );
+        vm.stopPrank();
+
+        assertEq(bridged, routed, "the pool did not take the routed amount");
+        assertEq(pool.nativeTaken(), budget, "the messaging fee did not arrive");
+        assertEq(pool.lastDstEid(), DESTINATION_EID, "destination endpoint id");
+        assertEq(pool.lastTo(), bytes32(uint256(uint160(RECIPIENT))), "far side recipient");
+        assertEq(USER.balance, walletBefore - budget, "the caller paid something other than the budget");
+        assertEq(tokenIn.allowance(address(router), address(pool)), 0, "allowance left behind");
+        _assertRouterEmpty();
+    }
+
+    /// @notice An ERC-20 pull may carry the announced budget and nothing else.
+    function test_bridgeRejectsWrongValueForErc20Pull() public {
+        uint256 amountIn = 1_000e18;
+        uint256 budget = 0.01 ether;
+        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amountIn);
+        vm.expectRevert(
+            abi.encodeWithSelector(DeSpellRouter.NativeValueMismatch.selector, budget, budget + 1)
+        );
+        router.bridge{value: budget + 1}(
+            _pull(address(tokenIn), amountIn),
+            _approveAndSend(routed, budget),
+            _fee(0, address(0), 0),
+            _bridgeSpec(DESTINATION_EID, address(pool), RECIPIENT, budget, _poolLayout())
+        );
+        vm.stopPrank();
+    }
+
+    /// @notice A native pull carries the input and the budget, and the sum is exact.
+    function test_bridgeRejectsWrongValueForNativePull() public {
+        uint256 amountIn = 1 ether;
+        uint256 budget = 0.01 ether;
+        // Read the floor before the expectation: `SWAP_FLOOR_PPB()` is an external call, and
+        // `vm.expectRevert` watches the very next one.
+        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+
+        vm.startPrank(USER);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.NativeValueMismatch.selector, amountIn + budget, amountIn + budget + 1
+            )
+        );
+        router.bridge{value: amountIn + budget + 1}(
+            _pull(address(0), amountIn),
+            _nativeBridgeCalls(routed + budget),
+            _fee(0, address(0), 0),
+            _bridgeSpec(DESTINATION_CHAIN_ID, address(nativeBridge), RECIPIENT, budget, _noLayout())
+        );
+        vm.stopPrank();
+    }
+
+    /// @notice Whatever the bridge does not spend of the budget goes back to the caller, which
+    ///         is the sweep that was already there rather than a new refund path.
+    function test_bridgeRefundsUnusedBudget() public {
+        uint256 amountIn = 1_000e18;
+        uint256 budget = 0.02 ether;
+        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        pool.setFeeRefundBps(5_000);
+        uint256 walletBefore = USER.balance;
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amountIn);
+        router.bridge{value: budget}(
+            _pull(address(tokenIn), amountIn),
+            _approveAndSend(routed, budget),
+            _fee(0, address(0), 0),
+            _bridgeSpec(DESTINATION_EID, address(pool), RECIPIENT, budget, _poolLayout())
+        );
+        vm.stopPrank();
+
+        assertEq(pool.nativeTaken(), budget / 2, "the pool kept more than it charged");
+        assertEq(USER.balance, walletBefore - budget / 2, "the unspent half did not come back");
+        _assertRouterEmpty();
+    }
+
+    /// @notice Native may only leave through the last call. Without this rule a pinned call in
+    ///         the middle of the route could spend the announced fee somewhere that is not the
+    ///         bridge, and security claim 7 would hold for ERC-20 routes only.
+    function test_bridgeRejectsValueOnNonLastCall() public {
+        uint256 amountIn = 1_000e18;
+        uint256 budget = 0.01 ether;
+        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+
+        DeSpellRouter.Call[] memory sending = _approveAndSend(routed, budget - 1);
+        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](3);
+        calls[0] = _fillerCall();
+        calls[0].value = 1;
+        calls[1] = sending[0];
+        calls[2] = sending[1];
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amountIn);
+        vm.expectRevert(abi.encodeWithSelector(DeSpellRouter.CallValueForbidden.selector, 0));
+        router.bridge{value: budget}(
+            _pull(address(tokenIn), amountIn),
+            calls,
+            _fee(0, address(0), 0),
+            _bridgeSpec(DESTINATION_EID, address(pool), RECIPIENT, budget, _poolLayout())
+        );
+        vm.stopPrank();
+    }
+
+    /// @notice The ceiling is defence in depth: the pull already bound what the router holds.
+    ///         What it adds is a revert anyone can read.
+    function test_bridgeRejectsValueAboveAllowance() public {
+        uint256 amountIn = 1_000e18;
+        uint256 budget = 0.01 ether;
+        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amountIn);
+        vm.expectRevert(
+            abi.encodeWithSelector(DeSpellRouter.CallValueAboveBudget.selector, 1, budget + 1, budget)
+        );
+        router.bridge{value: budget}(
+            _pull(address(tokenIn), amountIn),
+            _approveAndSend(routed, budget + 1),
+            _fee(0, address(0), 0),
+            _bridgeSpec(DESTINATION_EID, address(pool), RECIPIENT, budget, _poolLayout())
+        );
+        vm.stopPrank();
+    }
+
+    /// @notice The attack the assertion exists for. Word 0 points at a forged tail, so the
+    ///         pool would decode a different destination and a different recipient while
+    ///         words 4 and 5 still carry the announced ones.
+    function test_bridgeRejectsNonCanonicalOffset() public {
+        uint256 amountIn = 1_000e18;
+        uint256 budget = 0.01 ether;
+        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+
+        DeSpellRouter.Call[] memory calls = _approveAndSend(routed, budget);
+        bytes memory forged = calls[1].data;
+        assembly ("memory-safe") {
+            mstore(add(forged, 36), 0x180)
+        }
+        calls[1].data = forged;
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amountIn);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgeLayoutWordMismatch.selector,
+                POOL_OFFSET_WORD,
+                POOL_CANONICAL_OFFSET,
+                0x180
+            )
+        );
+        router.bridge{value: budget}(
+            _pull(address(tokenIn), amountIn),
+            calls,
+            _fee(0, address(0), 0),
+            _bridgeSpec(DESTINATION_EID, address(pool), RECIPIENT, budget, _poolLayout())
+        );
+        vm.stopPrank();
+    }
+
+    /// @notice The route may only hand over the list its pin committed to.
+    function test_bridgeRejectsLayoutHashMismatch() public {
+        uint256 amountIn = 1_000e18;
+        uint256 budget = 0.01 ether;
+        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+
+        DeSpellRouter.LayoutWord[] memory wider = new DeSpellRouter.LayoutWord[](2);
+        wider[0] = _layoutWord(POOL_OFFSET_WORD, POOL_CANONICAL_OFFSET);
+        wider[1] = _layoutWord(POOL_DOMAIN_WORD, DESTINATION_EID);
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amountIn);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgeLayoutHashMismatch.selector,
+                _layoutHash(_poolLayout()),
+                _layoutHash(wider)
+            )
+        );
+        router.bridge{value: budget}(
+            _pull(address(tokenIn), amountIn),
+            _approveAndSend(routed, budget),
+            _fee(0, address(0), 0),
+            _bridgeSpec(DESTINATION_EID, address(pool), RECIPIENT, budget, wider)
+        );
+        vm.stopPrank();
+    }
+
+    /// @notice A pin with a fully static head asserts nothing, so a list handed to it is a
+    ///         claim nobody checks. It is refused rather than ignored.
+    function test_bridgeRejectsLayoutWithoutPin() public {
+        uint256 amountIn = 1_000e18;
+        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+
+        DeSpellRouter.LayoutWord[] memory layout = new DeSpellRouter.LayoutWord[](1);
+        layout[0] = _layoutWord(CCTP_DOMAIN_WORD, DESTINATION_DOMAIN);
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amountIn);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgeLayoutNotDeclared.selector,
+                address(messenger),
+                MockTokenMessenger.depositForBurn.selector
+            )
+        );
+        router.bridge(
+            _pull(address(tokenIn), amountIn),
+            _approveAndBurn(routed),
+            _fee(0, address(0), 0),
+            _bridgeSpec(DESTINATION_DOMAIN, address(messenger), RECIPIENT, 0, layout)
+        );
+        vm.stopPrank();
+    }
+
+    /// @notice The list is caller supplied, so the loop over it is bounded.
+    function test_bridgeRejectsLayoutTooLong() public {
+        uint256 amountIn = 1_000e18;
+        uint256 budget = 0.01 ether;
+        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+
+        uint256 tooMany = router.MAX_LAYOUT_WORDS() + 1;
+        DeSpellRouter.LayoutWord[] memory layout = new DeSpellRouter.LayoutWord[](tooMany);
+        for (uint256 index = 0; index < tooMany; ++index) {
+            layout[index] = _layoutWord(uint8(index), 0);
+        }
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amountIn);
+        vm.expectRevert(
+            abi.encodeWithSelector(DeSpellRouter.BridgeLayoutLengthInvalid.selector, tooMany)
+        );
+        router.bridge{value: budget}(
+            _pull(address(tokenIn), amountIn),
+            _approveAndSend(routed, budget),
+            _fee(0, address(0), 0),
+            _bridgeSpec(DESTINATION_EID, address(pool), RECIPIENT, budget, layout)
+        );
+        vm.stopPrank();
+    }
+
+    /// @notice A DLN order carries its far-side recipient as `bytes`, which `recipientWord`
+    ///         cannot reach. The assertion list reaches the word behind the offset, and this
+    ///         is the positive half: an order addressed to the announced recipient goes out.
+    function test_bridge_orderSourceBindsItsBytesRecipient() public {
+        uint256 amountIn = 1_000e18;
+        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amountIn);
+        uint256 bridged = router.bridge{value: ORDER_FIXED_NATIVE_FEE}(
+            _pull(address(tokenIn), amountIn),
+            _approveAndOrder(routed, ORDER_FIXED_NATIVE_FEE, RECIPIENT),
+            _fee(0, address(0), 0),
+            _bridgeSpec(
+                DESTINATION_CHAIN_ID, address(orderBridge), address(0), ORDER_FIXED_NATIVE_FEE, _orderLayout()
+            )
+        );
+        vm.stopPrank();
+
+        assertEq(bridged, routed, "the order source did not take the routed amount");
+        assertEq(orderBridge.nativeTaken(), ORDER_FIXED_NATIVE_FEE, "the fixed native fee did not arrive");
+        assertEq(orderBridge.lastTakeChainId(), DESTINATION_CHAIN_ID, "take chain id");
+        assertEq(orderBridge.lastReceiverDst(), abi.encodePacked(RECIPIENT), "far side recipient");
+        _assertRouterEmpty();
+    }
+
+    /// @notice The negative half: an order addressed to someone else is refused by the word
+    ///         behind the `receiverDst` offset, not by anything the router could read directly.
+    function test_bridgeRejectsBytesRecipientMismatch() public {
+        uint256 amountIn = 1_000e18;
+        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        address stranger = address(0xDEAD);
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amountIn);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgeLayoutWordMismatch.selector,
+                ORDER_RECEIVER_DATA_WORD,
+                uint256(uint160(RECIPIENT)) << 96,
+                uint256(uint160(stranger)) << 96
+            )
+        );
+        router.bridge{value: ORDER_FIXED_NATIVE_FEE}(
+            _pull(address(tokenIn), amountIn),
+            _approveAndOrder(routed, ORDER_FIXED_NATIVE_FEE, stranger),
+            _fee(0, address(0), 0),
+            _bridgeSpec(
+                DESTINATION_CHAIN_ID, address(orderBridge), address(0), ORDER_FIXED_NATIVE_FEE, _orderLayout()
+            )
+        );
+        vm.stopPrank();
+    }
+
+    /// @notice CCTP has no native fee and a fully static head, so v1.2 changes nothing about
+    ///         it: the pin carries no assertion, the announcement carries no budget and no
+    ///         list, and the route sends the same bytes it always did.
+    function test_cctpPathUnchanged() public {
+        assertEq(
+            router.pinOf(address(messenger), MockTokenMessenger.depositForBurn.selector).layoutHash,
+            bytes32(0),
+            "the CCTP pin grew an assertion"
+        );
+
+        uint256 amountIn = 1_000e18;
+        uint256 fee = _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - fee;
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amountIn);
+        vm.expectEmit(true, true, true, true, address(router));
+        emit DeSpellRouter.Bridged(
+            USER,
+            address(tokenIn),
+            amountIn,
+            fee,
+            routed,
+            address(0),
+            DESTINATION_DOMAIN,
+            address(messenger),
+            RECIPIENT,
+            0,
+            0
+        );
+        uint256 bridged = router.bridge(
+            _pull(address(tokenIn), amountIn),
+            _approveAndBurn(routed),
+            _fee(0, address(0), 0),
+            _bridgeTo(address(messenger), RECIPIENT)
+        );
+        vm.stopPrank();
+
+        assertEq(bridged, routed, "bridged amount");
+        assertEq(messenger.burned(), routed, "messenger did not take the routed amount");
+        _assertRouterEmpty();
+    }
+
+    /// @notice For a native pull the input and the messaging fee are the same asset, so the
+    ///         contract reports one number twice rather than pretending to have split it.
+    function test_nativeSpentEqualsAmountBridgedForNativePull() public {
+        uint256 amountIn = 1 ether;
+        uint256 budget = 0.01 ether;
+        uint256 fee = _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - fee;
+
+        vm.startPrank(USER);
+        vm.expectEmit(true, true, true, true, address(router));
+        emit DeSpellRouter.Bridged(
+            USER,
+            address(0),
+            amountIn,
+            fee,
+            routed + budget,
+            address(0),
+            DESTINATION_CHAIN_ID,
+            address(nativeBridge),
+            RECIPIENT,
+            budget,
+            routed + budget
+        );
+        uint256 bridged = router.bridge{value: amountIn + budget}(
+            _pull(address(0), amountIn),
+            _nativeBridgeCalls(routed + budget),
+            _fee(0, address(0), 0),
+            _bridgeSpec(DESTINATION_CHAIN_ID, address(nativeBridge), RECIPIENT, budget, _noLayout())
+        );
+        vm.stopPrank();
+
+        assertEq(bridged, routed + budget, "bridged amount");
+        assertEq(nativeBridge.sent(), routed + budget, "the bridge did not receive the whole value");
+        _assertRouterEmpty();
+    }
+
+    /// @notice Native that was forced in before the route is not part of the budget arithmetic,
+    ///         and it leaves with the caller like any other leftover.
+    function test_forcedNativeDustGoesToCaller() public {
+        uint256 dust = 3 wei;
+        vm.deal(address(router), dust);
+
+        uint256 amountIn = 1_000e18;
+        uint256 budget = 0.02 ether;
+        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        pool.setFeeRefundBps(5_000);
+        uint256 walletBefore = USER.balance;
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amountIn);
+        router.bridge{value: budget}(
+            _pull(address(tokenIn), amountIn),
+            _approveAndSend(routed, budget),
+            _fee(0, address(0), 0),
+            _bridgeSpec(DESTINATION_EID, address(pool), RECIPIENT, budget, _poolLayout())
+        );
+        vm.stopPrank();
+
+        assertEq(pool.nativeTaken(), budget / 2, "the dust changed what the bridge charged");
+        assertEq(USER.balance, walletBefore - budget / 2 + dust, "the dust did not go to the caller");
+        _assertRouterEmpty();
+    }
+
+    /// @notice The budget arrives through `bridge`, never through a bare transfer.
+    function test_receiveStillRejectsOutsideRoute() public {
+        vm.deal(USER, 1 ether);
+        vm.prank(USER);
+        (bool ok, bytes memory reason) = address(router).call{value: 1 ether}("");
+        assertFalse(ok, "router accepted a donation");
+        assertEq(bytes4(reason), DeSpellRouter.NativeNotAccepted.selector, "wrong revert reason");
+        assertEq(address(router).balance, 0, "router holds native");
+    }
+
+    /// @dev One `bridgeNative` call carrying `value`. The canonical bridge mock has a fully
+    ///      static head, so its pin carries no assertion and its route hands over no list.
+    function _nativeBridgeCalls(uint256 value)
+        internal
+        view
+        returns (DeSpellRouter.Call[] memory calls)
+    {
+        calls = new DeSpellRouter.Call[](1);
+        calls[0] = DeSpellRouter.Call({
+            target: address(nativeBridge),
+            value: value,
+            data: abi.encodeCall(MockNativeBridge.bridgeNative, (DESTINATION_CHAIN_ID, RECIPIENT))
+        });
+    }
+
     function test_version_isTheStringInTheSalt() public view {
-        assertEq(router.VERSION(), "v1.1", "version string");
+        assertEq(router.VERSION(), "v1.2", "version string");
         assertEq(
             keccak256(abi.encodePacked("DeSpellRouter", router.VERSION())),
-            keccak256(abi.encodePacked("DeSpellRouter", "v1.1")),
+            keccak256(abi.encodePacked("DeSpellRouter", "v1.2")),
             "salt preimage"
         );
     }
@@ -2718,12 +3434,12 @@ contract DeSpellRouterBridgeTest is RouterFixture {
         vm.expectRevert(
             abi.encodeWithSelector(DeSpellRouter.PinSelectorForbidden.selector, TRANSFER_SELECTOR)
         );
-        router.setPin(target, TRANSFER_SELECTOR, allowed, allowed, NO_WORD, NO_WORD, bytes32(0), address(0));
+        router.setPin(target, TRANSFER_SELECTOR, allowed, allowed, NO_WORD, NO_WORD, bytes32(0), bytes32(0), address(0));
         vm.expectRevert(
             abi.encodeWithSelector(DeSpellRouter.PinSelectorForbidden.selector, TRANSFER_FROM_SELECTOR)
         );
         router.setPin(
-            target, TRANSFER_FROM_SELECTOR, allowed, allowed, NO_WORD, NO_WORD, bytes32(0), address(0)
+            target, TRANSFER_FROM_SELECTOR, allowed, allowed, NO_WORD, NO_WORD, bytes32(0), bytes32(0), address(0)
         );
         vm.stopPrank();
     }
@@ -2752,6 +3468,12 @@ contract RouterHandler is StdUtils {
     uint8 internal constant NO_WORD = 0xff;
     uint32 internal constant DESTINATION_DOMAIN = 6;
 
+    /// @dev The same three numbers `RouterFixture` uses for the Stargate shaped pool, repeated
+    ///      here because the handler is a separate contract with no access to the fixture.
+    uint32 internal constant DESTINATION_EID = 30_110;
+    uint8 internal constant POOL_OFFSET_WORD = 0;
+    uint256 internal constant POOL_CANONICAL_OFFSET = 0x80;
+
     DeSpellRouter internal immutable router;
     MockERC20 internal immutable tokenIn;
     MockERC20 internal immutable tokenOut;
@@ -2759,6 +3481,7 @@ contract RouterHandler is StdUtils {
     MockRouterDex internal immutable dex;
     MockRouterVault internal immutable vault;
     MockTokenMessenger internal immutable messenger;
+    MockPayableTokenBridge internal immutable pool;
     address internal immutable recipient;
     address internal immutable referrer;
 
@@ -2786,6 +3509,16 @@ contract RouterHandler is StdUtils {
     ///         2026-09-13 re-review's findings H3 and H4, so this has to stay 0 forever.
     uint256 public bridgePinAccepted;
 
+    /// @notice The native fee budget every accepted bridge announced, and what actually left
+    ///         the router of it. The second can never exceed the first: the budget is bound by
+    ///         `_pull`, only the last call may spend it, and the sweep returns the rest.
+    uint256 public bridgeNativeAllowance;
+    uint256 public bridgeNativeSpent;
+
+    /// @notice Counts routes whose bridge call carried a non-canonical offset word and were
+    ///         accepted anyway. The canonical encoding assertion has to keep this at 0.
+    uint256 public forgedLayoutAccepted;
+
     /// @notice The last fuzzed token a successful route approved, so the allowance invariant
     ///         can look at it as well as at the three tokens it knows by name.
     address public lastArbitraryApproveTarget;
@@ -2798,6 +3531,7 @@ contract RouterHandler is StdUtils {
         MockRouterDex dexAddress,
         MockRouterVault vaultAddress,
         MockTokenMessenger messengerAddress,
+        MockPayableTokenBridge poolAddress,
         address outputRecipient,
         address registeredReferrer
     ) {
@@ -2808,6 +3542,7 @@ contract RouterHandler is StdUtils {
         dex = dexAddress;
         vault = vaultAddress;
         messenger = messengerAddress;
+        pool = poolAddress;
         recipient = outputRecipient;
         referrer = registeredReferrer;
     }
@@ -2983,7 +3718,9 @@ contract RouterHandler is StdUtils {
             DeSpellRouter.BridgeSpec({
                 destinationDomainOrChainId: DESTINATION_DOMAIN,
                 bridgeTarget: address(messenger),
-                recipient: recipient
+                recipient: recipient,
+                nativeFeeBudget: 0,
+                layout: new DeSpellRouter.LayoutWord[](0)
             })
         ) {
             routed += 1;
@@ -3277,7 +4014,9 @@ contract RouterHandler is StdUtils {
             DeSpellRouter.BridgeSpec({
                 destinationDomainOrChainId: DESTINATION_DOMAIN,
                 bridgeTarget: address(messenger),
-                recipient: recipient
+                recipient: recipient,
+                nativeFeeBudget: 0,
+                layout: new DeSpellRouter.LayoutWord[](0)
             })
         ) {
             bridgePinAccepted += 1;
@@ -3332,6 +4071,7 @@ contract RouterHandler is StdUtils {
             NO_WORD,
             NO_WORD,
             address(vault).codehash,
+            bytes32(0),
             address(0)
         ) {} catch {
             rejected += 1;
@@ -3359,6 +4099,147 @@ contract RouterHandler is StdUtils {
     // -- internals -----------------------------------------------------------
 
     /// @dev One `depositForBurn` call, the shape `lib/router/cctp.ts` builds.
+    /// @notice A bridge whose messaging fee arrives as `msg.value`. The announced budget is
+    ///         the only native the router may take in and the only native the route may spend,
+    ///         which is what `invariant_bridgeNativeFeeNeverExceedsBudget` measures.
+    function handleBridgeWithNativeFee(uint96 amountSeed, uint32 rateSeed, uint16 budgetSeed) external {
+        _bridgeThroughThePool(amountSeed, rateSeed, budgetSeed, 0);
+    }
+
+    /// @notice The same route with a pool that hands part of the fee straight back. The refund
+    ///         lands on the router mid-route and has to leave again in the same transaction.
+    function handleBridgeRefundingPartOfTheBudget(
+        uint96 amountSeed,
+        uint32 rateSeed,
+        uint16 budgetSeed,
+        uint16 refundSeed
+    ) external {
+        _bridgeThroughThePool(amountSeed, rateSeed, budgetSeed, bound(refundSeed, 1, 10_000));
+    }
+
+    /// @notice The forged offset word, run as a handler so the fuzzer tries it in every order
+    ///         and against every state the other handlers leave behind. It has to be refused
+    ///         every single time, and `forgedLayoutAccepted` is what would say otherwise.
+    function handleBridgeWithForgedOffsetWord(uint96 amountSeed, uint16 budgetSeed) external {
+        uint256 amount = bound(amountSeed, 1, 1e24);
+        uint256 budget = bound(budgetSeed, 0, 1e18);
+        uint256 fee = router.quoteSwapFee(amount, 0);
+        uint256 amountToRoute = amount - fee;
+
+        tokenIn.mint(address(this), amount);
+        tokenIn.approve(address(router), amount);
+        vm.deal(address(this), address(this).balance + budget);
+
+        bytes memory forged = _sendTokenData(amountToRoute);
+        assembly ("memory-safe") {
+            mstore(add(forged, 36), 0x180)
+        }
+
+        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](2);
+        calls[0] = DeSpellRouter.Call({
+            target: address(tokenIn),
+            value: 0,
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(pool), amountToRoute)
+        });
+        calls[1] = DeSpellRouter.Call({target: address(pool), value: budget, data: forged});
+
+        try router.bridge{value: budget}(
+            DeSpellRouter.Pull({token: address(tokenIn), amount: amount}),
+            calls,
+            DeSpellRouter.FeeSpec({ratePpb: 0, referrer: address(0), referrerSharePpb: 0}),
+            DeSpellRouter.BridgeSpec({
+                destinationDomainOrChainId: DESTINATION_EID,
+                bridgeTarget: address(pool),
+                recipient: recipient,
+                nativeFeeBudget: budget,
+                layout: _poolLayout()
+            })
+        ) {
+            forgedLayoutAccepted += 1;
+        } catch {
+            rejected += 1;
+        }
+    }
+
+    function _bridgeThroughThePool(
+        uint96 amountSeed,
+        uint32 rateSeed,
+        uint16 budgetSeed,
+        uint256 refundBps
+    ) private {
+        uint256 amount = bound(amountSeed, 1, 1e24);
+        uint32 rate = uint32(bound(rateSeed, 0, router.MAX_FEE_PPB()));
+        uint256 budget = bound(budgetSeed, 0, 1e18);
+        pool.setFeeRefundBps(refundBps);
+
+        uint256 fee = router.quoteSwapFee(amount, rate);
+        uint256 amountToRoute = amount - fee;
+
+        tokenIn.mint(address(this), amount);
+        tokenIn.approve(address(router), amount);
+        vm.deal(address(this), address(this).balance + budget);
+
+        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](2);
+        calls[0] = DeSpellRouter.Call({
+            target: address(tokenIn),
+            value: 0,
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(pool), amountToRoute)
+        });
+        calls[1] = DeSpellRouter.Call({
+            target: address(pool),
+            value: budget,
+            data: _sendTokenData(amountToRoute)
+        });
+
+        uint256 poolBefore = address(pool).balance;
+        try router.bridge{value: budget}(
+            DeSpellRouter.Pull({token: address(tokenIn), amount: amount}),
+            calls,
+            DeSpellRouter.FeeSpec({ratePpb: rate, referrer: address(0), referrerSharePpb: 0}),
+            DeSpellRouter.BridgeSpec({
+                destinationDomainOrChainId: DESTINATION_EID,
+                bridgeTarget: address(pool),
+                recipient: recipient,
+                nativeFeeBudget: budget,
+                layout: _poolLayout()
+            })
+        ) {
+            routed += 1;
+            volume += amount;
+            feesPaid += fee;
+            bridgeNativeAllowance += budget;
+            bridgeNativeSpent += address(pool).balance - poolBefore;
+        } catch {
+            rejected += 1;
+        }
+    }
+
+    /// @dev Taxi mode: no extra options, no compose message, an empty `oftCmd`.
+    function _sendTokenData(uint256 amount) private view returns (bytes memory) {
+        return abi.encodeCall(
+            MockPayableTokenBridge.sendToken,
+            (
+                MockPayableTokenBridge.SendParam({
+                    dstEid: DESTINATION_EID,
+                    to: bytes32(uint256(uint160(recipient))),
+                    amountLD: amount,
+                    minAmountLD: amount,
+                    extraOptions: "",
+                    composeMsg: "",
+                    oftCmd: ""
+                }),
+                MockPayableTokenBridge.MessagingFee({nativeFee: 0, lzTokenFee: 0}),
+                address(router)
+            )
+        );
+    }
+
+    /// @dev The pool pin's assertion: word 0 is the `SendParam` offset and it is canonical.
+    function _poolLayout() private pure returns (DeSpellRouter.LayoutWord[] memory layout) {
+        layout = new DeSpellRouter.LayoutWord[](1);
+        layout[0] = DeSpellRouter.LayoutWord({word: POOL_OFFSET_WORD, value: POOL_CANONICAL_OFFSET});
+    }
+
     function _burnCall(uint256 amount, address mintRecipient)
         private
         view
@@ -3407,7 +4288,7 @@ contract DeSpellRouterInvariantTest is RouterFixture {
     function setUp() public {
         _deployFixture();
         handler = new RouterHandler(
-            router, tokenIn, tokenOut, stray, dex, vault, messenger, RECIPIENT, REFERRER
+            router, tokenIn, tokenOut, stray, dex, vault, messenger, pool, RECIPIENT, REFERRER
         );
 
         // The handler holds the owner role, so the invariants have to survive pins, the pause
@@ -3426,6 +4307,23 @@ contract DeSpellRouterInvariantTest is RouterFixture {
     ///         point ends by sweeping the output, the remaining input and any native out.
     function invariant_routerHoldsNothing() public view {
         _assertRouterEmpty();
+    }
+
+    /// @notice v1.2 security claim 7, the native half: a bridge route never spends more native
+    ///         than the budget its `BridgeSpec` announced, in any order the fuzzer finds. The
+    ///         second assertion is the same sentence for the assertion list: a route whose
+    ///         bridge call carried a forged offset word is never accepted.
+    function invariant_bridgeNativeFeeNeverExceedsBudget() public view {
+        assertLe(
+            handler.bridgeNativeSpent(),
+            handler.bridgeNativeAllowance(),
+            "a bridge route spent more native than it announced"
+        );
+        assertEq(
+            handler.forgedLayoutAccepted(),
+            0,
+            "a bridge call with a non-canonical offset word was accepted"
+        );
     }
 
     /// @notice Fee arithmetic, `FD9`: "a caller cannot ask for a cheaper route than the hook
