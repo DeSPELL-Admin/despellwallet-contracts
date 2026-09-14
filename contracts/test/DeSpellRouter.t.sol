@@ -10,6 +10,7 @@ import {DeSpellRouter} from "../DeSpellRouter.sol";
 import {MockERC20} from "./MockERC20.sol";
 import {
     MockFalseReturnERC20,
+    MockNativeBouncer,
     MockNativeBridge,
     MockNativeRejector,
     MockOrderBridge,
@@ -2027,6 +2028,56 @@ contract DeSpellRouterTest is RouterFixture {
         vm.stopPrank();
     }
 
+    /**
+     * @notice A canonical-encoding assertion without an argument word is an assertion nothing
+     *         would ever evaluate, so `setPin` refuses it.
+     * @dev Only `bridge` reads `layoutHash`, and only a pin that declares an argument word is a
+     *      bridge pin. Before the 2026-09-15 review's `M2` such a pin was legal on chain: it was
+     *      not a bridge pin, so `swap` and `deposit` would run it from any position in the route
+     *      and `_checkBridgeLayout` would never see it. `lib/router/pins.ts` already threw for
+     *      exactly this combination; this is the immutable half holding the same invariant.
+     */
+    function test_setPin_refusesALayoutWithNoArgumentWord() public {
+        MockPinTarget target = new MockPinTarget();
+        DeSpellRouter.LayoutWord[] memory layout = new DeSpellRouter.LayoutWord[](1);
+        layout[0] = _layoutWord(0, 0x20);
+
+        vm.startPrank(OWNER);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.PinLayoutWithoutArgumentWord.selector,
+                address(target),
+                MockPinTarget.ping.selector
+            )
+        );
+        router.setPin(
+            address(target),
+            MockPinTarget.ping.selector,
+            true,
+            false,
+            NO_WORD,
+            NO_WORD,
+            bytes32(0),
+            _layoutHash(layout),
+            address(0)
+        );
+
+        // The same list is accepted the moment the pin declares a word, because then the pin is
+        // a bridge pin and `bridge` compares every word the list names.
+        router.setPin(
+            address(target),
+            MockPinTarget.ping.selector,
+            true,
+            false,
+            NO_WORD,
+            1,
+            bytes32(0),
+            _layoutHash(layout),
+            address(0)
+        );
+        vm.stopPrank();
+    }
+
     function test_setPin_removalTakesEffect() public {
         vm.prank(OWNER);
         router.setPin(
@@ -3199,6 +3250,66 @@ contract DeSpellRouterBridgeTest is RouterFixture {
         assertEq(pool.nativeTaken(), budget / 2, "the dust changed what the bridge charged");
         assertEq(USER.balance, walletBefore - budget / 2 + dust, "the dust did not go to the caller");
         _assertRouterEmpty();
+    }
+
+    /**
+     * @notice A contract caller cannot strand native in the router during its own refund.
+     * @dev `_sweep` sends the leftover native last and forwards all gas, so the caller's
+     *      `receive()` runs inside that transfer while the reentrancy flag is still set, which
+     *      means the router's own `receive()` still accepts. Before the 2026-09-15 review's
+     *      `L7` whatever arrived there stayed: it landed after the last sweep line and no owner
+     *      power can move it. The sweep now re-reads its own balance and reverts, so
+     *      "the router holds nothing between transactions" is true by construction rather than
+     *      by the caller's good behaviour.
+     */
+    function test_bridge_refusesNativePushedBackDuringTheRefund() public {
+        MockNativeBouncer bouncer = new MockNativeBouncer(payable(address(router)));
+        uint256 amountIn = 1_000e18;
+        uint256 budget = 0.02 ether;
+        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        pool.setFeeRefundBps(5_000);
+
+        tokenIn.mint(address(bouncer), amountIn);
+        vm.deal(address(bouncer), budget + 1 wei);
+        bouncer.callTarget(
+            address(tokenIn), abi.encodeWithSelector(APPROVE_SELECTOR, address(router), amountIn), 0
+        );
+
+        // The control: with no bounce the refund lands with the caller and the router empties.
+        bouncer.call(
+            abi.encodeCall(
+                DeSpellRouter.bridge,
+                (
+                    _pull(address(tokenIn), amountIn),
+                    _approveAndSend(routed, budget),
+                    _fee(0, address(0), 0),
+                    _bridgeSpec(DESTINATION_EID, address(pool), RECIPIENT, budget, _poolLayout())
+                )
+            ),
+            budget
+        );
+        assertEq(address(router).balance, 0, "the sweep emptied the router");
+
+        tokenIn.mint(address(bouncer), amountIn);
+        vm.deal(address(bouncer), budget + 1 wei);
+        bouncer.callTarget(
+            address(tokenIn), abi.encodeWithSelector(APPROVE_SELECTOR, address(router), amountIn), 0
+        );
+        bouncer.setBounce(1 wei);
+        vm.expectRevert(abi.encodeWithSelector(DeSpellRouter.NativeResidue.selector, uint256(1)));
+        bouncer.call(
+            abi.encodeCall(
+                DeSpellRouter.bridge,
+                (
+                    _pull(address(tokenIn), amountIn),
+                    _approveAndSend(routed, budget),
+                    _fee(0, address(0), 0),
+                    _bridgeSpec(DESTINATION_EID, address(pool), RECIPIENT, budget, _poolLayout())
+                )
+            ),
+            budget
+        );
+        assertEq(address(router).balance, 0, "the router kept nothing after the revert");
     }
 
     /// @notice The budget arrives through `bridge`, never through a bare transfer.
@@ -4444,50 +4555,76 @@ contract DeSpellRouterInvariantTest is RouterFixture {
  *      fixture holds, so the two sides cannot drift apart silently.
  */
 contract DeSpellRouterLayoutHashTest is RouterTestBase {
-    /// @dev `stargate-send-token-offset`.
+    /// @dev `stargate-send-token`, the production nine word assertion.
     bytes32 internal constant VECTOR_STARGATE =
-        0x0a6c23eaa18b6e98b3626a363a7f60a2abf28c560f61169225702d58d453c7bd;
+        0xe5e01f3820c96334fc39795228af2da24c1f745c776001d50cb76dc7c166b153;
     /// @dev `two-words`.
     bytes32 internal constant VECTOR_TWO_WORDS =
         0xf63be956f2986bcffc54028a2b14679c425df850ae5ace0b0de5c2862a98cd47;
-    /// @dev `debridge-create-salted-order`.
+    /// @dev `debridge-create-salted-order`, the production twenty one word assertion.
     bytes32 internal constant VECTOR_DEBRIDGE =
-        0x340890cc32ad48c9db0893d245d37edc4908dc78474473a963a0b1ccce8d0f2e;
-    /// @dev `sixteen-words`.
-    bytes32 internal constant VECTOR_SIXTEEN =
-        0xb3dcc50b7f3ff43cfd6552292ce64f696f73651af392a03bf3e26c294c4f3e88;
+        0x940040d2eae5d81d9c4d7fd382b2d435651b1b5dd10bea0a5068aa36a6ad43ae;
+    /// @dev `thirty-two-words`.
+    bytes32 internal constant VECTOR_THIRTY_TWO =
+        0xba4b5003ad3569e2e15c0a684526468fc9b3f13a9714af832e231ece2577aa56;
     /// @dev `highest-word-and-value`.
     bytes32 internal constant VECTOR_HIGHEST =
         0x31f771154208245957e526eb9c5efdd944d4c6c78aeefca57d2e863a32de9e8b;
 
+    /// @dev The sample router address the Stargate vector binds `refundAddress` to.
+    address internal constant VECTOR_ROUTER = 0x1111111111111111111111111111111111111111;
+
     function test_layoutHashGoldenVectors() public pure {
-        DeSpellRouter.LayoutWord[] memory stargate = new DeSpellRouter.LayoutWord[](1);
+        // Stargate `sendToken`: four head offsets, three empty tail lengths, the reviewed
+        // `lzTokenFee` zero and `refundAddress` bound to the router.
+        DeSpellRouter.LayoutWord[] memory stargate = new DeSpellRouter.LayoutWord[](9);
         stargate[0] = DeSpellRouter.LayoutWord({word: 0, value: 128});
-        assertEq(keccak256(abi.encode(stargate)), VECTOR_STARGATE, "stargate-send-token-offset");
+        stargate[1] = DeSpellRouter.LayoutWord({word: 2, value: 0});
+        stargate[2] = DeSpellRouter.LayoutWord({word: 3, value: uint256(uint160(VECTOR_ROUTER))});
+        stargate[3] = DeSpellRouter.LayoutWord({word: 8, value: 224});
+        stargate[4] = DeSpellRouter.LayoutWord({word: 9, value: 256});
+        stargate[5] = DeSpellRouter.LayoutWord({word: 10, value: 288});
+        stargate[6] = DeSpellRouter.LayoutWord({word: 11, value: 0});
+        stargate[7] = DeSpellRouter.LayoutWord({word: 12, value: 0});
+        stargate[8] = DeSpellRouter.LayoutWord({word: 13, value: 0});
+        assertEq(keccak256(abi.encode(stargate)), VECTOR_STARGATE, "stargate-send-token");
 
         DeSpellRouter.LayoutWord[] memory two = new DeSpellRouter.LayoutWord[](2);
         two[0] = DeSpellRouter.LayoutWord({word: 0, value: 128});
         two[1] = DeSpellRouter.LayoutWord({word: 4, value: 30_110});
         assertEq(keccak256(abi.encode(two)), VECTOR_TWO_WORDS, "two-words");
 
-        DeSpellRouter.LayoutWord[] memory dln = new DeSpellRouter.LayoutWord[](7);
+        // deBridge `createSaltedOrder`: ten head offsets across both levels, the nine tail
+        // lengths that place them, and the two reviewed constants.
+        DeSpellRouter.LayoutWord[] memory dln = new DeSpellRouter.LayoutWord[](21);
         dln[0] = DeSpellRouter.LayoutWord({word: 0, value: 192});
-        dln[1] = DeSpellRouter.LayoutWord({word: 17, value: 20});
-        dln[2] = DeSpellRouter.LayoutWord({word: 19, value: 20});
-        dln[3] = DeSpellRouter.LayoutWord({
-            word: 20,
-            value: uint256(uint160(0x1111111111111111111111111111111111111111)) << 96
-        });
-        dln[4] = DeSpellRouter.LayoutWord({word: 23, value: 0});
-        dln[5] = DeSpellRouter.LayoutWord({word: 24, value: 0});
-        dln[6] = DeSpellRouter.LayoutWord({word: 25, value: 0});
+        dln[1] = DeSpellRouter.LayoutWord({word: 2, value: 832});
+        dln[2] = DeSpellRouter.LayoutWord({word: 3, value: 0});
+        dln[3] = DeSpellRouter.LayoutWord({word: 4, value: 864});
+        dln[4] = DeSpellRouter.LayoutWord({word: 5, value: 896});
+        dln[5] = DeSpellRouter.LayoutWord({word: 8, value: 352});
+        dln[6] = DeSpellRouter.LayoutWord({word: 11, value: 416});
+        dln[7] = DeSpellRouter.LayoutWord({word: 12, value: 0});
+        dln[8] = DeSpellRouter.LayoutWord({word: 13, value: 480});
+        dln[9] = DeSpellRouter.LayoutWord({word: 14, value: 544});
+        dln[10] = DeSpellRouter.LayoutWord({word: 15, value: 576});
+        dln[11] = DeSpellRouter.LayoutWord({word: 16, value: 608});
+        dln[12] = DeSpellRouter.LayoutWord({word: 17, value: 20});
+        dln[13] = DeSpellRouter.LayoutWord({word: 19, value: 20});
+        dln[14] = DeSpellRouter.LayoutWord({word: 21, value: 20});
+        dln[15] = DeSpellRouter.LayoutWord({word: 23, value: 0});
+        dln[16] = DeSpellRouter.LayoutWord({word: 24, value: 0});
+        dln[17] = DeSpellRouter.LayoutWord({word: 25, value: 0});
+        dln[18] = DeSpellRouter.LayoutWord({word: 26, value: 0});
+        dln[19] = DeSpellRouter.LayoutWord({word: 27, value: 0});
+        dln[20] = DeSpellRouter.LayoutWord({word: 28, value: 0});
         assertEq(keccak256(abi.encode(dln)), VECTOR_DEBRIDGE, "debridge-create-salted-order");
 
-        DeSpellRouter.LayoutWord[] memory sixteen = new DeSpellRouter.LayoutWord[](16);
-        for (uint256 index = 0; index < 16; ++index) {
-            sixteen[index] = DeSpellRouter.LayoutWord({word: uint8(index), value: index * 7 + 1});
+        DeSpellRouter.LayoutWord[] memory ceiling = new DeSpellRouter.LayoutWord[](32);
+        for (uint256 index = 0; index < 32; ++index) {
+            ceiling[index] = DeSpellRouter.LayoutWord({word: uint8(index), value: index * 7 + 1});
         }
-        assertEq(keccak256(abi.encode(sixteen)), VECTOR_SIXTEEN, "sixteen-words");
+        assertEq(keccak256(abi.encode(ceiling)), VECTOR_THIRTY_TWO, "thirty-two-words");
 
         DeSpellRouter.LayoutWord[] memory highest = new DeSpellRouter.LayoutWord[](1);
         highest[0] = DeSpellRouter.LayoutWord({word: 31, value: type(uint256).max});

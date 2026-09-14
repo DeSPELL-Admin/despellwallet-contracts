@@ -336,6 +336,53 @@ contract MockNativeRejector {
     }
 }
 
+/**
+ * @notice A caller that pushes native back into the router while the router is refunding it.
+ * @dev `_sweep` sends the leftover native last and `_sendNative` forwards all gas, so this
+ *      contract's `receive()` runs inside that transfer, and the router's own `receive()` still
+ *      accepts native because the reentrancy flag is set until `_sweep` returns. Before the
+ *      2026-09-15 review's `L7` the pushed wei stayed in the router with no owner power able to
+ *      move it. It now reverts `NativeResidue`, which is what this mock exists to prove.
+ */
+contract MockNativeBouncer {
+    address payable public immutable router;
+    uint256 public bounce;
+
+    constructor(address payable router_) {
+        router = router_;
+    }
+
+    function setBounce(uint256 amount) external {
+        bounce = amount;
+    }
+
+    function call(bytes calldata data, uint256 value) external payable returns (bytes memory) {
+        return callTarget(router, data, value);
+    }
+
+    function callTarget(address target, bytes memory data, uint256 value)
+        public
+        payable
+        returns (bytes memory)
+    {
+        (bool ok, bytes memory result) = target.call{value: value}(data);
+        if (!ok) {
+            assembly ("memory-safe") {
+                revert(add(result, 0x20), mload(result))
+            }
+        }
+        return result;
+    }
+
+    receive() external payable {
+        uint256 amount = bounce;
+        if (amount == 0) return;
+        bounce = 0;
+        (bool ok,) = router.call{value: amount}("");
+        ok; // 되돌아가면 그것도 결과다. 라우터의 `_sweep`이 잔액을 다시 재는 것이 요점이다.
+    }
+}
+
 /// @notice A target that does nothing. Used for pin tests where the call itself is irrelevant
 ///         and only the allowlist decision is under test.
 contract MockPinTarget {
@@ -387,6 +434,9 @@ contract MockPayableTokenBridge {
     uint256 public calls;
     uint32 public lastDstEid;
     bytes32 public lastTo;
+    /// @dev Where the unspent native actually went. A refund address the route chose freely
+    ///      is the 2026-09-15 review's `H2`, so a test needs to be able to read it back.
+    address public lastRefundAddress;
 
     error NativeRefundFailed();
 
@@ -410,6 +460,7 @@ contract MockPayableTokenBridge {
         lastDstEid = sendParam.dstEid;
         lastTo = sendParam.to;
 
+        lastRefundAddress = refundAddress;
         uint256 refund = (msg.value * feeRefundBps) / 10_000;
         nativeTaken += msg.value - refund;
         if (refund != 0) {
@@ -447,6 +498,11 @@ contract MockOrderBridge {
     uint256 public nativeTaken;
     uint256 public lastTakeChainId;
     bytes public lastReceiverDst;
+    /// @dev The destination-chain call the order carries. An offset pointed at a forged tail
+    ///      is how this field gets filled while the word at the canonical position reads zero,
+    ///      which is the 2026-09-15 review's `H1`.
+    bytes public lastExternalCall;
+    address public lastGivePatchAuthority;
 
     error NativeFeeMismatch();
 
@@ -468,6 +524,8 @@ contract MockOrderBridge {
         nativeTaken += msg.value;
         lastTakeChainId = order.takeChainId;
         lastReceiverDst = order.receiverDst;
+        lastExternalCall = order.externalCall;
+        lastGivePatchAuthority = order.givePatchAuthoritySrc;
         orderId = keccak256(abi.encode(order.giveAmount, order.takeChainId, order.receiverDst));
     }
 }

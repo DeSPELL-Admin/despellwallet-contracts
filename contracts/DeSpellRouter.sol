@@ -143,12 +143,15 @@ pragma solidity 0.8.28;
  *         about the whole route rather than about one call of it. Since v1.2 the same is
  *         true of native: on the bridge path only that last call may carry `value`, so a
  *         messaging fee cannot be spent anywhere but on the bridge that was announced.
- *      9. **A word number means what the reviewer meant only in a canonical encoding.** A
- *         bridge pin whose entry point has a dynamic head carries `layoutHash`, and `bridge`
- *         compares every word that assertion names with the bytes the route is sending, so
- *         an offset pointed at a forged tail is refused before any balance moves.
  *      8. **A pin never points at an address without code.** The code hash check is optional
  *         for a proxy; the existence of code is not optional for anything.
+ *      9. **A word number means what the reviewer meant only in a canonical encoding.** A
+ *         bridge pin whose entry point has a dynamic head carries `layoutHash`, and `bridge`
+ *         compares every word that assertion names with the bytes the route is sending. The
+ *         assertion names **every** head offset, at every nesting level, so an offset pointed
+ *         at a forged tail is refused before any balance moves. Naming only the outermost one
+ *         would leave the rest free, and a decoder follows the offsets rather than the word
+ *         numbers this contract read.
  *
  *      Together those bound the worst case of any single bug to the funds inside that one
  *      transaction, which are the funds the caller chose to put in.
@@ -272,10 +275,22 @@ contract DeSpellRouter {
     uint8 public constant MAX_ARGUMENT_WORD = 31;
 
     /// @notice The most calldata words one bridge pin's canonical-encoding assertion may
-    ///         name. An assertion states the head offsets of a reviewed entry point and the
-    ///         few static words behind them, so sixteen is far more than any bridge needs,
-    ///         and it bounds the one loop `bridge` runs over caller-supplied data.
-    uint256 public constant MAX_LAYOUT_WORDS = 16;
+    ///         name. An assertion states **every** head offset of a reviewed entry point, at
+    ///         every nesting level, plus the tail lengths and reviewed constants behind them.
+    /// @dev 32 is the natural ceiling rather than a chosen budget: a word index is a `uint8`
+    ///      capped at `MAX_ARGUMENT_WORD` = 31 and the list is ascending without duplicates,
+    ///      so a longer list cannot exist. It was 16 until 2026-09-15, and 16 was too small
+    ///      for a sound assertion: deBridge's `createSaltedOrder` needs 10 head offsets, 9
+    ///      tail lengths and 2 reviewed constants, which is 21. A cap that cannot hold the
+    ///      complete assertion is a cap that keeps the incomplete one.
+    ///
+    ///      Cost at the new ceiling. The list is calldata the caller supplies, so 32 entries
+    ///      cost about 3.4k gas to bring in, the `keccak256(abi.encode(layout))` over 66
+    ///      words costs about 0.4k, and the per-word `_argumentWord` compare is about 40 gas
+    ///      each. deBridge's real 21 word list measures around 12k gas on top of a bridge
+    ///      that already costs several hundred thousand. `forge test --gas-report` on
+    ///      `RouterCanonicalEncoding.t.sol` is where that number is re-measured.
+    uint256 public constant MAX_LAYOUT_WORDS = 32;
 
     /// @notice Version string that goes into the CREATE2 salt. Part of the deployed code so
     ///         an address can be asked what it is. `scripts/build-router.mjs` reads this
@@ -550,6 +565,9 @@ contract DeSpellRouter {
     error PinIsBridgeOnly(address target, bytes4 selector);
     error PinSelectorForbidden(bytes4 selector);
     error PinArgumentWordsForbidden(address target, bytes4 selector);
+    /// @notice A pin carries a canonical-encoding assertion but declares no argument word, so
+    ///         it is not a bridge pin and nothing would ever evaluate that assertion.
+    error PinLayoutWithoutArgumentWord(address target, bytes4 selector);
     error ArgumentWordOutOfRange(uint8 word);
     error DuplicateArgumentWord(uint8 word);
     error CodeHashMismatch(address target, bytes32 expected, bytes32 actual);
@@ -561,6 +579,9 @@ contract DeSpellRouter {
     error TransferFailed(address token, address to, uint256 amount);
     error TransferFromFailed(address token, address from, uint256 amount);
     error NativeTransferFailed(address to, uint256 amount);
+    /// @notice Native arrived back in the router after the final sweep had already run, so
+    ///         "the router holds nothing between transactions" would have stopped being true.
+    error NativeResidue(uint256 amount);
     error BridgeTargetMismatch(address announced, address lastCall);
     error BridgePinNotLast(uint256 index, address target, bytes4 selector);
     error BridgeArgumentMissing(uint256 needed, uint256 length);
@@ -901,6 +922,15 @@ contract DeSpellRouter {
         }
         if (recipientWord != NO_ARGUMENT_WORD && recipientWord == domainWord) {
             revert DuplicateArgumentWord(recipientWord);
+        }
+        // Only `bridge` reads `layoutHash`, and only a pin that declares an argument word is
+        // a bridge pin. So a pin with an assertion and no argument word is a pin whose
+        // assertion is never evaluated: it would run through `swap` and `deposit`, from any
+        // position in the route, carrying a promise nothing checks. `lib/router/pins.ts`
+        // already refused that combination off chain; this is the immutable half holding the
+        // same invariant.
+        if (layoutHash != bytes32(0) && recipientWord == NO_ARGUMENT_WORD && domainWord == NO_ARGUMENT_WORD) {
+            revert PinLayoutWithoutArgumentWord(target, selector);
         }
 
         bytes32 key = pinKey(target, selector);
@@ -1411,6 +1441,16 @@ contract DeSpellRouter {
      *      power can move it, which is the price of the owner having no power to move funds.
      *      What such a token cannot do any more is stay reachable: `_resetApprovals` runs
      *      before this and takes the allowance with it.
+     *
+     *      **Nothing may arrive after the last line.** `_sendNative` forwards all gas, so the
+     *      caller's own `receive()` runs inside that transfer, and `receive()` still accepts
+     *      native because the reentrancy flag is set until this function returns. A contract
+     *      caller could therefore push ETH back into the router after the sweep had already
+     *      measured the balance, and it would sit here with no owner power able to move it.
+     *      Reverting is the right answer rather than stranding it: the only way to reach this
+     *      line is for the caller to have sent the router native it did not ask for, which is
+     *      a bug in the caller, and "the router holds nothing between transactions" stays true
+     *      by construction rather than by the caller's good behaviour.
      */
     function _sweep(address tokenIn, address tokenOut, address recipient) private {
         uint256 outBalance = _selfBalance(tokenOut);
@@ -1420,7 +1460,11 @@ contract DeSpellRouter {
         if (inBalance != 0) _send(tokenIn, msg.sender, inBalance);
 
         uint256 nativeLeft = address(this).balance;
-        if (nativeLeft != 0) _sendNative(msg.sender, nativeLeft);
+        if (nativeLeft != 0) {
+            _sendNative(msg.sender, nativeLeft);
+            uint256 residue = address(this).balance;
+            if (residue != 0) revert NativeResidue(residue);
+        }
     }
 
     // -- Arithmetic and balances ---------------------------------------------
