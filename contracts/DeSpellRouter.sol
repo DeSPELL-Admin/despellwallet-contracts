@@ -112,6 +112,12 @@ pragma solidity 0.8.28;
  *         `proposePin` and waits `PIN_ACTIVATION_DELAY` (24 hours) in the open, and anyone may
  *         call `activatePin` once the clock runs out. Taking permission away, including the
  *         guardian's `pause`, is immediate in every phase.
+ *     16. **One route cannot take more than the owner opened, per input token.** `inputCaps`
+ *         holds a per token ceiling in that token's own units and `capsEnforced` is true at
+ *         deployment, so a token nobody has opened routes nothing. There is no oracle in here:
+ *         the founder's "10 USD per transaction" is turned into token units by the bootstrap
+ *         scripts, which print what they computed. Raising a cap or turning enforcement off
+ *         waits the same 24 hours as a pin add; lowering a cap is immediate.
  *
  *      ## The security claim, stated so it can be checked
  *
@@ -504,6 +510,14 @@ contract DeSpellRouter {
         bytes32 layoutHash;
     }
 
+    /// @notice One raise of a per token input cap, waiting out `PIN_ACTIVATION_DELAY`.
+    /// @dev Same shape and same rule as `PendingPin`: `readyAt == 0` is "nothing waiting", and
+    ///      lowering a cap never comes through here because taking room away is immediate.
+    struct PendingCap {
+        uint64 readyAt;
+        uint256 cap;
+    }
+
     // -- State ---------------------------------------------------------------
 
     /// @notice Sets pins, the fee recipient, the referrer registry and the guardian, and may
@@ -541,6 +555,27 @@ contract DeSpellRouter {
     ///         whose `readyAt` is 0 when nothing is waiting. One pin has at most one pending
     ///         change; proposing again replaces it and restarts the wait.
     mapping(bytes32 key => PendingPin proposal) public pendingPins;
+
+    /// @notice The most one route may take from a caller, per input token, in that token's own
+    ///         units. `address(0)` is the chain's native asset, the same key `Pull` uses.
+    /// @dev Zero means "not allowed" rather than "no limit" while `capsEnforced` is true, so a
+    ///      token the owner has never thought about routes nothing. This contract reads no
+    ///      price feed and never will: a router that trusts an oracle for a safety limit has a
+    ///      new way to be attacked in exchange for a nicer unit. The USD number the founder set
+    ///      (10 USD per transaction) is turned into these token units by the bootstrap scripts,
+    ///      which do read a reference price and print what they computed.
+    mapping(address token => uint256 cap) public inputCaps;
+
+    /// @notice While true, `_pull` refuses an input above that token's cap. True at deployment.
+    bool public capsEnforced;
+
+    /// @notice Per token cap change waiting out `PIN_ACTIVATION_DELAY`, or `readyAt == 0` when
+    ///         nothing is waiting for that token.
+    mapping(address token => PendingCap proposal) public pendingInputCaps;
+
+    /// @notice When `capsEnforced` may be turned off, or 0 when nothing is waiting. Turning it
+    ///         back on needs no proposal, so one timestamp says everything this needs to say.
+    uint64 public capsDisableReadyAt;
 
     // -- Events --------------------------------------------------------------
 
@@ -642,6 +677,24 @@ contract DeSpellRouter {
     ///         no function that reopens it.
     event BootstrapFinished(address indexed by, uint256 at);
 
+    /// @notice One input token's per transaction cap was written, in that token's own units.
+    event InputCapSet(address indexed token, uint256 cap);
+
+    /// @notice A cap raise started its wait.
+    event InputCapProposed(address indexed token, uint256 cap, uint256 readyAt);
+
+    /// @notice The owner dropped a cap raise before it was activated.
+    event InputCapProposalCancelled(address indexed token);
+
+    /// @notice Cap enforcement was turned on or off.
+    event CapsEnforcedSet(bool enforced);
+
+    /// @notice Turning cap enforcement off started its wait.
+    event CapsDisableProposed(uint256 readyAt);
+
+    /// @notice The owner dropped that proposal.
+    event CapsDisableProposalCancelled();
+
     event FeeRecipientSet(address indexed feeRecipient);
     event ReferrerSet(address indexed referrer, bool registered);
     event GuardianSet(address indexed guardian);
@@ -696,6 +749,22 @@ contract DeSpellRouter {
     error NoPendingPin(address target, bytes4 selector);
     /// @notice The proposal exists but its clock has not run out.
     error PinActivationTooEarly(address target, bytes4 selector, uint256 readyAt);
+    /// @notice The route wants to take more of this token than one transaction may take. A cap
+    ///         of 0 means the owner never opened this token at all.
+    error InputAboveCap(address token, uint256 amount, uint256 cap);
+    /// @notice The bootstrap window is closed and this `setInputCap` would raise the cap, so it
+    ///         has to go through `proposeInputCap` and wait.
+    error CapChangeNeedsProposal(address token);
+    /// @notice Nothing is waiting for this token's cap.
+    error NoPendingInputCap(address token);
+    /// @notice The cap raise exists but its clock has not run out.
+    error InputCapActivationTooEarly(address token, uint256 readyAt);
+    /// @notice The bootstrap window is closed and turning enforcement off has to wait.
+    error CapsEnforcementChangeNeedsProposal();
+    /// @notice Nothing is waiting to turn enforcement off.
+    error NoPendingCapsDisable();
+    /// @notice The proposal to turn enforcement off exists but its clock has not run out.
+    error CapsDisableTooEarly(uint256 readyAt);
     error CallFailed(uint256 index, bytes reason);
     error InsufficientOutput(uint256 amountOut, uint256 minAmount);
     error BalanceUnavailable(address token);
@@ -746,6 +815,7 @@ contract DeSpellRouter {
         feeRecipient = initialFeeRecipient;
         guardian = initialGuardian;
         bootstrapOpen = true;
+        capsEnforced = true;
         emit OwnershipTransferred(address(0), initialOwner);
         emit FeeRecipientSet(initialFeeRecipient);
         emit GuardianSet(initialGuardian);
@@ -1151,6 +1221,88 @@ contract DeSpellRouter {
     }
 
     /**
+     * @notice Set what one route may take of one input token, in that token's own units.
+     * @dev Lowering a cap, including to zero, is immediate in every phase: it takes room away,
+     *      and a delay on that is a delay on the only move that stops a route that is already
+     *      too large. Raising one after the bootstrap window is a loosening and goes through
+     *      `proposeInputCap` like a pin does.
+     *
+     *      There is no USD in here and no price feed. The founder's number is 10 USD per
+     *      transaction; `scripts/router-bootstrap-dryrun.mjs` and `scripts/deploy-router.mjs`
+     *      read a reference price, turn that number into token units with a margin, and print
+     *      what they computed so the value that goes on chain is one a person looked at.
+     */
+    function setInputCap(address token, uint256 cap) external onlyOwner {
+        if (!bootstrapOpen && cap > inputCaps[token]) revert CapChangeNeedsProposal(token);
+        inputCaps[token] = cap;
+        emit InputCapSet(token, cap);
+    }
+
+    /// @notice Start the clock on raising one token's cap.
+    function proposeInputCap(address token, uint256 cap) external onlyOwner {
+        uint256 readyAt = block.timestamp + PIN_ACTIVATION_DELAY;
+        pendingInputCaps[token] = PendingCap({readyAt: uint64(readyAt), cap: cap});
+        emit InputCapProposed(token, cap, readyAt);
+    }
+
+    /// @notice Write a cap raise that has waited out `PIN_ACTIVATION_DELAY`. Anyone may call it,
+    ///         for the same reason `activatePin` is open to anyone.
+    function activateInputCap(address token) external {
+        PendingCap memory proposal = pendingInputCaps[token];
+        if (proposal.readyAt == 0) revert NoPendingInputCap(token);
+        if (block.timestamp < proposal.readyAt) {
+            revert InputCapActivationTooEarly(token, proposal.readyAt);
+        }
+        delete pendingInputCaps[token];
+        inputCaps[token] = proposal.cap;
+        emit InputCapSet(token, proposal.cap);
+    }
+
+    /// @notice Drop a waiting cap raise. Owner only.
+    function cancelPendingInputCap(address token) external onlyOwner {
+        if (pendingInputCaps[token].readyAt == 0) revert NoPendingInputCap(token);
+        delete pendingInputCaps[token];
+        emit InputCapProposalCancelled(token);
+    }
+
+    /**
+     * @notice Turn the per token caps on or off.
+     * @dev Turning them on is immediate in every phase. Turning them off removes every limit at
+     *      once, which is the largest loosening this contract has, so after the bootstrap window
+     *      it goes through `proposeCapsDisabled` and waits in the open like everything else that
+     *      hands out permission.
+     */
+    function setCapsEnforced(bool enforced) external onlyOwner {
+        if (!enforced && !bootstrapOpen) revert CapsEnforcementChangeNeedsProposal();
+        capsEnforced = enforced;
+        emit CapsEnforcedSet(enforced);
+    }
+
+    /// @notice Start the clock on turning the caps off.
+    function proposeCapsDisabled() external onlyOwner {
+        uint256 readyAt = block.timestamp + PIN_ACTIVATION_DELAY;
+        capsDisableReadyAt = uint64(readyAt);
+        emit CapsDisableProposed(readyAt);
+    }
+
+    /// @notice Turn the caps off once that proposal has waited out `PIN_ACTIVATION_DELAY`.
+    function activateCapsDisabled() external {
+        uint64 readyAt = capsDisableReadyAt;
+        if (readyAt == 0) revert NoPendingCapsDisable();
+        if (block.timestamp < readyAt) revert CapsDisableTooEarly(readyAt);
+        capsDisableReadyAt = 0;
+        capsEnforced = false;
+        emit CapsEnforcedSet(false);
+    }
+
+    /// @notice Drop the waiting proposal to turn the caps off. Owner only.
+    function cancelPendingCapsDisable() external onlyOwner {
+        if (capsDisableReadyAt == 0) revert NoPendingCapsDisable();
+        capsDisableReadyAt = 0;
+        emit CapsDisableProposalCancelled();
+    }
+
+    /**
      * @notice Close the bootstrap window. Irreversible.
      * @dev After this, `setPin` only tightens and every addition or loosening waits 24 hours in
      *      the open. There is no function that opens the window again, and that is the whole
@@ -1399,6 +1551,14 @@ contract DeSpellRouter {
      *      route can never bring in native the announcement did not name.
      */
     function _pull(Pull calldata pull, uint256 nativeExtra) private returns (uint256 received) {
+        // The cap is read against the announced amount rather than against what arrives, so it
+        // is decided before any balance moves and a fee on transfer token cannot buy room by
+        // delivering less than it was asked for. A cap of 0 is "this token is not open", which
+        // is why the default of every token this contract has never been told about is 0.
+        if (capsEnforced) {
+            uint256 cap = inputCaps[pull.token];
+            if (pull.amount > cap) revert InputAboveCap(pull.token, pull.amount, cap);
+        }
         if (pull.token == NATIVE) {
             uint256 expected = pull.amount + nativeExtra;
             if (msg.value != expected) revert NativeValueMismatch(expected, msg.value);

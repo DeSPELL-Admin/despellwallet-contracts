@@ -104,6 +104,7 @@ contract RouterPinMutationVectorsTest is CanonicalEncodingBase {
             address(messenger)
         );
         vm.stopPrank();
+        _openInputCaps(address(tokenIn), address(0));
 
         tokenIn.mint(USER, 10_000e18);
         vm.deal(USER, 10 ether);

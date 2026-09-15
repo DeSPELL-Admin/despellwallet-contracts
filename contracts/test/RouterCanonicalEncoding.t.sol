@@ -69,6 +69,16 @@ abstract contract CanonicalEncodingBase is StdAssertions, StdUtils {
         return DeSpellRouter.Pull({token: token, amount: amount});
     }
 
+    /// @dev `capsEnforced` is true from the constructor and an unopened token has a cap of 0,
+    ///      which means "not allowed". Every fixture here opens its input tokens while the
+    ///      bootstrap window is still open, which is the order the deployment runbook asks for.
+    function _openInputCaps(address first, address second) internal {
+        vm.startPrank(OWNER);
+        router.setInputCap(first, type(uint256).max);
+        router.setInputCap(second, type(uint256).max);
+        vm.stopPrank();
+    }
+
     uint8 internal constant LAYOUT_LENGTH_WORD = 0xff;
     uint8 internal constant LAYOUT_RECIPIENT_FLAG = 0x80;
 
@@ -151,6 +161,7 @@ contract RouterDlnLayoutForgeryTest is CanonicalEncodingBase {
             address(orderBridge)
         );
         vm.stopPrank();
+        _openInputCaps(address(tokenIn), address(0));
 
         tokenIn.mint(USER, 10_000e18);
         vm.deal(USER, 10 ether);
@@ -484,6 +495,7 @@ contract RouterStargateRefundTest is CanonicalEncodingBase {
             address(pool)
         );
         vm.stopPrank();
+        _openInputCaps(address(tokenIn), address(0));
 
         tokenIn.mint(USER, 10_000e18);
         vm.deal(USER, 10 ether);

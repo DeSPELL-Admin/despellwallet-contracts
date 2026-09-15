@@ -379,10 +379,26 @@ abstract contract RouterFixture is RouterTestBase {
             address(orderBridge)
         );
         router.setReferrer(REFERRER, true);
+        // The per token input caps, filled while the bootstrap window is still open, which is
+        // the sequence the deployment runbook prescribes. `capsEnforced` is true from the
+        // constructor, so a fixture that skipped this line would route nothing at all: an
+        // unopened token has a cap of 0 and 0 means "not allowed", not "no limit".
+        router.setInputCap(address(0), type(uint256).max);
+        router.setInputCap(address(tokenIn), type(uint256).max);
+        router.setInputCap(address(tokenOut), type(uint256).max);
+        router.setInputCap(address(stray), type(uint256).max);
+        router.setInputCap(address(weth), type(uint256).max);
         vm.stopPrank();
 
         tokenOut.mint(address(dex), 1e45);
         vm.deal(address(dex), 1e24);
+    }
+
+    /// @dev Opens one more input token for a test that mints its own. Immediate because the
+    ///      fixture leaves the bootstrap window open.
+    function _openInputCap(address token) internal {
+        vm.prank(OWNER);
+        router.setInputCap(token, type(uint256).max);
     }
 
     // -- route builders ------------------------------------------------------
@@ -1683,6 +1699,7 @@ contract DeSpellRouterTest is RouterFixture {
     function test_swap_taxedTokenChargesTheFeeOnWhatArrived() public {
         MockTaxedERC20 taxed = new MockTaxedERC20();
         MockPinTarget sink = new MockPinTarget();
+        _openInputCap(address(taxed));
         vm.prank(OWNER);
         router.setPin(
             address(sink),
@@ -1724,6 +1741,7 @@ contract DeSpellRouterTest is RouterFixture {
 
     function test_swap_tokenReturningFalseIsRejected() public {
         MockFalseReturnERC20 liar = new MockFalseReturnERC20();
+        _openInputCap(address(liar));
         liar.mint(USER, 1_000e18);
         liar.setTransferReturns(false);
 

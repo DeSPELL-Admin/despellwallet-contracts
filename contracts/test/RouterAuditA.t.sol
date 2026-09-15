@@ -582,6 +582,7 @@ contract RouterAuditEdgeCaseTest is RouterFixture {
         bomb = new AuditReturnBomb();
         stubbornToken = new AuditNoZeroApproveToken();
         dirtyToken = new AuditDirtyBoolToken();
+        _openInputCap(address(dirtyToken));
 
         vm.startPrank(OWNER);
         router.setPin(
