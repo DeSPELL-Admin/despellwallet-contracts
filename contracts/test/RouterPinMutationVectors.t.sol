@@ -47,7 +47,7 @@ contract RouterPinMutationVectorsTest is CanonicalEncodingBase {
 
     function setUp() public {
         router = new DeSpellRouter(OWNER, FEE_RECIPIENT, GUARDIAN);
-        floorPpb = router.SWAP_FLOOR_PPB();
+        floorPpb = router.OTHER_FEE_PPB();
         tokenIn = new MockERC20();
         tokenOut = new MockERC20();
         orderBridge = new MockOrderBridge();

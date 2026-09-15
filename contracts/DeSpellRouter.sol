@@ -193,20 +193,50 @@ pragma solidity 0.8.28;
  *
  *      Rates are parts per billion, the same unit as the fee hook, because the founder's
  *      rate table needs numbers that basis points cannot express (`G10`). 1 ppb =
- *      0.0000001%, so 0.25% = 2,500,000 ppb and the 1% ceiling = 10,000,000 ppb.
+ *      0.0000001%, so 0.01% = 100,000 ppb and the 1% ceiling = 10,000,000 ppb.
  *
- *      `swap` clamps the caller's rate up to `SWAP_FLOOR_PPB` and rejects anything above
- *      `MAX_FEE_PPB`. The floor is the same single number the hook enforces (`FD9`), so a
- *      caller cannot ask for a cheaper route than the hook would have allowed. On Ethereum
- *      mainnet (chain id 1) the rate is 0: gas there costs more than the fee is worth, and
- *      the founder decided the nominal rate is not collected (`G10` item c).
+ *      **The rate depends on what the trade touches** (`G10` as the founder amended it on
+ *      2026-09-15). One rate for every trade was a rate that was too high for a stablecoin
+ *      pair, whose whole spread is a few basis points, and too low for the long tail, where we
+ *      do the most work. The owner puts tokens in classes and the classes carry the rates:
+ *
+ *      | class    | rate            | what is in it |
+ *      |----------|-----------------|---------------|
+ *      | `Stable` | 100,000 ppb, 0.01% | USDC, USDT, DAI, USDS |
+ *      | `Major`  | 500,000 ppb, 0.05% | native, WETH, wstETH, cbBTC, WBTC |
+ *      | `Other`  | 1,500,000 ppb, 0.15% | everything the owner has not classified |
+ *
+ *      **A pair takes the worse of its two classes.** stable with stable is stable, major with
+ *      stable is major, and anything paired with an unclassified token is `Other`. Taking the
+ *      better one would let anyone buy the stable rate for any token by pairing it with USDC,
+ *      which is the same as having no table. `bridge` asks no such question: a bridge leg moves
+ *      one asset between chains, so its rate is the flat `BRIDGE_FEE_PPB`, 0.01%.
+ *
+ *      `swap` clamps the caller's rate up to the pair's class rate and rejects anything above
+ *      `MAX_FEE_PPB`, so a caller can ask to pay more and never less. On Ethereum mainnet
+ *      (chain id 1) the rate is 0: gas there costs more than the fee is worth, and the founder
+ *      decided the nominal rate is not collected (`G10` item c).
+ *
+ *      **The fee is capped per input token.** `feeCapByToken` holds a ceiling in that token's
+ *      own units, 0 means no cap, and the founder's number is 500 USD per transaction. Without
+ *      it a 0.15% rate on a large enough trade is a number nobody intended to charge. The USD
+ *      to token conversion is not in here, for the same reason `inputCaps` has no oracle: the
+ *      bootstrap scripts read a reference price, apply a margin, and print what they computed.
  *
  *      `deposit` has no fee at all. Its floor is 0. A vault deposit is not a trade and the
  *      fee table gives it no rate. That is exactly why it needs its own pin bit: a rate of
- *      zero on a door that reaches every pinned DEX is a free swap, not a deposit.
+ *      zero on a door that reaches every pinned DEX is a free swap, not a deposit. Plain
+ *      transfers never reach this contract, so they are 0 by construction rather than by rule.
  *
- *      The fee rounds up, matching the hook and its client mirror. The referrer split
- *      rounds down out of the fee, so the two parts can never exceed the fee.
+ *      The fee rounds up, matching the hook and its client mirror, and the cap applies after
+ *      the rounding. The referrer split rounds down out of the capped fee, so the two parts can
+ *      never exceed what the user actually paid.
+ *
+ *      **The ERC-7579 fee hook has to move first.** The hook enforces one floor rate for a
+ *      Kernel batch and it is still 2,500,000 ppb. A client that sends a 100,000 ppb fee leg
+ *      while the hook demands 0.25% has every batch reverted. The order is: lower the hook with
+ *      `setFeePolicy(recipient, 5000)`, then ship the client. See `contracts/README-fee-hook.md`
+ *      and `docs/reference/ENGINEERING.md` section 6.
  *
  *      ## Deployment
  *
@@ -269,9 +299,25 @@ contract DeSpellRouter {
     ///         Same number as `DeSpellFeeHook.MAX_FEE_RATE_PPB`.
     uint32 public constant MAX_FEE_PPB = 10_000_000;
 
-    /// @notice Floor the `swap` path clamps up to: 2,500,000 ppb = 0.25%. Same number the
-    ///         hook enforces, so neither path can undercut the other (`FD9`).
-    uint32 public constant SWAP_FLOOR_PPB = 2_500_000;
+    /// @notice Rate for a trade between two `stable` tokens: 100,000 ppb = 0.01%.
+    uint32 public constant STABLE_FEE_PPB = 100_000;
+
+    /// @notice Rate for a trade that touches a `major` token and nothing worse: 500,000 ppb =
+    ///         0.05%.
+    uint32 public constant MAJOR_FEE_PPB = 500_000;
+
+    /// @notice Rate for a trade that touches any token the owner has not classified:
+    ///         1,500,000 ppb = 0.15%. This is the default, because a token nobody has looked at
+    ///         is the case where we do the most work and know the least.
+    uint32 public constant OTHER_FEE_PPB = 1_500_000;
+
+    /// @notice Rate for a bridge leg: 100,000 ppb = 0.01%. A bridge moves one asset between
+    ///         chains, so there is no pair to classify.
+    uint32 public constant BRIDGE_FEE_PPB = 100_000;
+
+    /// @notice The lowest rate the class table can produce. A caller may ask for more and never
+    ///         for less. Replaces `SWAP_FLOOR_PPB`, which was one number for every trade.
+    uint32 public constant MIN_FEE_PPB = STABLE_FEE_PPB;
 
     /// @notice Ceiling on the referrer's share of the DeSpell fee: 500,000,000 ppb = 50%
     ///         (`FD3`). The share is a share of our fee, never of the user's amount.
@@ -375,6 +421,21 @@ contract DeSpellRouter {
 
     // -- Call shapes ---------------------------------------------------------
 
+    /**
+     * @notice What a token is, for the purpose of the fee it attracts.
+     * @dev The order is the point: a smaller value is a worse class and a worse class is a
+     *      higher rate, so a pair's class is `min(classOf(in), classOf(out))` and `Other` is
+     *      both the default and the floor. A token the owner has never classified is `Other`,
+     *      which is the safe direction: charging too much for a token nobody reviewed is a
+     *      complaint, charging too little is a subsidy anyone can take by pairing an unknown
+     *      token with USDC.
+     */
+    enum TokenClass {
+        Other,
+        Major,
+        Stable
+    }
+
     /// @notice Which entry point this route came in through.
     /// @dev The three doors do not accept the same pins, so every check that depends on the
     ///      door needs to know which one it was rather than only whether it was the fee-free
@@ -408,9 +469,10 @@ contract DeSpellRouter {
         LayoutWord[] layout;
     }
 
-    /// @notice The DeSpell fee for this route. `ratePpb` is clamped up to `SWAP_FLOOR_PPB`
-    ///         on the swap path and must not exceed `MAX_FEE_PPB`. An unregistered
-    ///         `referrer` is demoted to a zero share rather than reverting (`FD3`).
+    /// @notice The DeSpell fee for this route. `ratePpb` is clamped up to the pair's class rate
+    ///         on the swap path, up to `BRIDGE_FEE_PPB` on the bridge path, and must not exceed
+    ///         `MAX_FEE_PPB`. An unregistered `referrer` is demoted to a zero share rather than
+    ///         reverting (`FD3`).
     struct FeeSpec {
         uint32 ratePpb;
         address referrer;
@@ -582,6 +644,24 @@ contract DeSpellRouter {
     ///      which do read a reference price and print what they computed.
     mapping(address token => uint256 cap) public inputCaps;
 
+    /// @notice What class each token is in. Unset is `Other`, which is the highest rate.
+    /// @dev Owner-set and **immediate in every phase**, including after `finishBootstrap`. The
+    ///      founder's line on 2026-09-15 is that only pins and input caps wait, because those
+    ///      two decide what a route may touch and how much it may move. A rate change cannot
+    ///      reach a balance the route was not already moving, it is bounded by `MAX_FEE_PPB`
+    ///      above and by the caller's own `minAmount` below, and making it wait would mean a
+    ///      day's delay on lowering a price for users as well as on raising one.
+    mapping(address token => TokenClass class) public tokenClass;
+
+    /// @notice The most fee one route may take of one input token, in that token's own units.
+    ///         0 means no cap, which is also the default.
+    /// @dev The founder's number is 500 USD per transaction. Like `inputCaps`, the USD to token
+    ///      conversion happens in the bootstrap scripts, which read a reference price and print
+    ///      what they computed. A token with no entry here is uncapped, so the cap table is
+    ///      something the operator opens deliberately rather than something a default pretends
+    ///      to have done.
+    mapping(address token => uint256 cap) public feeCapByToken;
+
     /// @notice While true, `_pull` refuses an input above that token's cap. True at deployment.
     bool public capsEnforced;
 
@@ -692,6 +772,12 @@ contract DeSpellRouter {
     /// @notice The bootstrap window closed. There is no event for reopening it because there is
     ///         no function that reopens it.
     event BootstrapFinished(address indexed by, uint256 at);
+
+    /// @notice One token's fee class was written.
+    event TokenClassSet(address indexed token, TokenClass tokenClass);
+
+    /// @notice One token's per transaction fee cap was written, in that token's own units.
+    event FeeCapSet(address indexed token, uint256 cap);
 
     /// @notice One input token's per transaction cap was written, in that token's own units.
     event InputCapSet(address indexed token, uint256 cap);
@@ -885,7 +971,13 @@ contract DeSpellRouter {
         returns (uint256 amountOut)
     {
         amountOut = _route(
-            pull, calls, effectiveSwapRatePpb(fee.ratePpb), fee.referrer, fee.referrerSharePpb, out, Entry.Swap
+            pull,
+            calls,
+            effectiveSwapRatePpb(fee.ratePpb, pull.token, out.token),
+            fee.referrer,
+            fee.referrerSharePpb,
+            out,
+            Entry.Swap
         );
     }
 
@@ -971,7 +1063,7 @@ contract DeSpellRouter {
 
         uint256 pulled = _pull(pull, destination.nativeFeeBudget);
         (uint256 feeAmount, address paidReferrer) = _takeFee(
-            pull.token, pulled, effectiveSwapRatePpb(fee.ratePpb), fee.referrer, fee.referrerSharePpb
+            pull.token, pulled, effectiveBridgeRatePpb(fee.ratePpb), fee.referrer, fee.referrerSharePpb
         );
 
         // A native pull and its messaging fee are the same asset, so the allowance the last
@@ -1059,20 +1151,64 @@ contract DeSpellRouter {
     }
 
     /**
-     * @notice The rate `swap` will actually charge for a requested rate.
-     * @dev Reverts above the ceiling, returns 0 on Ethereum mainnet, and otherwise returns
-     *      the requested rate clamped up to the floor. The client mirrors this function, so
-     *      a quote shown in the app and the fee charged on chain come from one rule.
+     * @notice The rate this pair of tokens attracts, before the caller's own request is
+     *         considered.
+     * @dev The worse of the two classes wins. Taking the better one would let anyone buy the
+     *      stable rate for any token by pairing it with USDC, which is the same as having no
+     *      table at all.
      */
-    function effectiveSwapRatePpb(uint32 ratePpb) public view returns (uint256) {
-        if (ratePpb > MAX_FEE_PPB) revert FeeRateTooHigh(ratePpb);
-        if (block.chainid == ETHEREUM_MAINNET_CHAIN_ID) return 0;
-        return ratePpb < SWAP_FLOOR_PPB ? SWAP_FLOOR_PPB : ratePpb;
+    function classRatePpb(address tokenIn, address tokenOut) public view returns (uint32) {
+        TokenClass classIn = tokenClass[tokenIn];
+        TokenClass classOut = tokenClass[tokenOut];
+        TokenClass worse = classIn <= classOut ? classIn : classOut;
+        if (worse == TokenClass.Stable) return STABLE_FEE_PPB;
+        if (worse == TokenClass.Major) return MAJOR_FEE_PPB;
+        return OTHER_FEE_PPB;
     }
 
-    /// @notice What `swap` would take from `amount` at `ratePpb`. Rounds up, like the hook.
-    function quoteSwapFee(uint256 amount, uint32 ratePpb) external view returns (uint256) {
-        return _feeOf(amount, effectiveSwapRatePpb(ratePpb));
+    /**
+     * @notice The rate `swap` will actually charge for a requested rate and a pair of tokens.
+     * @dev Reverts above the ceiling, returns 0 on Ethereum mainnet, and otherwise returns
+     *      the requested rate clamped up to this pair's class rate. The client mirrors this
+     *      function, so a quote shown in the app and the fee charged on chain come from one
+     *      rule.
+     */
+    function effectiveSwapRatePpb(uint32 ratePpb, address tokenIn, address tokenOut)
+        public
+        view
+        returns (uint256)
+    {
+        if (ratePpb > MAX_FEE_PPB) revert FeeRateTooHigh(ratePpb);
+        if (block.chainid == ETHEREUM_MAINNET_CHAIN_ID) return 0;
+        uint32 floorPpb = classRatePpb(tokenIn, tokenOut);
+        return ratePpb < floorPpb ? floorPpb : ratePpb;
+    }
+
+    /// @notice The rate `bridge` will actually charge. A bridge leg moves one asset between
+    ///         chains, so there is no pair and the floor is `BRIDGE_FEE_PPB`.
+    function effectiveBridgeRatePpb(uint32 ratePpb) public view returns (uint256) {
+        if (ratePpb > MAX_FEE_PPB) revert FeeRateTooHigh(ratePpb);
+        if (block.chainid == ETHEREUM_MAINNET_CHAIN_ID) return 0;
+        return ratePpb < BRIDGE_FEE_PPB ? BRIDGE_FEE_PPB : ratePpb;
+    }
+
+    /// @notice What `swap` would take from `amount`. Rounds up like the hook, then the input
+    ///         token's fee cap applies, which is the same order `_takeFee` uses.
+    function quoteSwapFee(uint256 amount, uint32 ratePpb, address tokenIn, address tokenOut)
+        external
+        view
+        returns (uint256)
+    {
+        return _capFee(tokenIn, _feeOf(amount, effectiveSwapRatePpb(ratePpb, tokenIn, tokenOut)));
+    }
+
+    /// @notice The same quote for the bridge path.
+    function quoteBridgeFee(uint256 amount, uint32 ratePpb, address token)
+        external
+        view
+        returns (uint256)
+    {
+        return _capFee(token, _feeOf(amount, effectiveBridgeRatePpb(ratePpb)));
     }
 
     // -- Owner and guardian --------------------------------------------------
@@ -1238,6 +1374,23 @@ contract DeSpellRouter {
         if (pendingPins[key].readyAt == 0) revert NoPendingPin(target, selector);
         delete pendingPins[key];
         emit PinProposalCancelled(key, target, selector);
+    }
+
+    /**
+     * @notice Put a token in a fee class, or take it out of one.
+     * @dev Immediate in every phase, including after `finishBootstrap`. See `tokenClass` for
+     *      why this is not one of the two things that wait.
+     */
+    function setTokenClass(address token, TokenClass newClass) external onlyOwner {
+        tokenClass[token] = newClass;
+        emit TokenClassSet(token, newClass);
+    }
+
+    /// @notice Set the most fee one route may take of one input token, in that token's own
+    ///         units. 0 means no cap. Immediate in every phase, for the same reason.
+    function setFeeCap(address token, uint256 cap) external onlyOwner {
+        feeCapByToken[token] = cap;
+        emit FeeCapSet(token, cap);
     }
 
     /**
@@ -1600,7 +1753,7 @@ contract DeSpellRouter {
         address referrer,
         uint32 referrerSharePpb
     ) private returns (uint256 feeAmount, address paidReferrer) {
-        feeAmount = _feeOf(amount, ratePpb);
+        feeAmount = _capFee(token, _feeOf(amount, ratePpb));
         if (feeAmount == 0) return (0, address(0));
 
         uint256 referrerAmount;
@@ -2112,6 +2265,15 @@ contract DeSpellRouter {
         if (ratePpb == 0) return 0;
         return (amount / PPB_DENOMINATOR) * ratePpb
             + ((amount % PPB_DENOMINATOR) * ratePpb + PPB_DENOMINATOR - 1) / PPB_DENOMINATOR;
+    }
+
+    /// @dev The per token fee ceiling, applied after rounding. A cap of 0 is no cap, which is
+    ///      every token the owner has not opened. The referrer's share is taken out of the
+    ///      capped number, so the two parts still cannot exceed what the user actually paid.
+    function _capFee(address token, uint256 feeAmount) private view returns (uint256) {
+        uint256 cap = feeCapByToken[token];
+        if (cap != 0 && feeAmount > cap) return cap;
+        return feeAmount;
     }
 
     function _selfBalance(address token) private view returns (uint256) {

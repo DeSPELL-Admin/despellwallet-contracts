@@ -126,7 +126,7 @@ contract RouterAuditGatesTest is RouterFixture {
      */
     function test_gate_N9_twoBridgeCallsInOneRouteAreRefused() public {
         uint256 amountIn = 1_000e18;
-        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - _ceilFee(amountIn, router.OTHER_FEE_PPB());
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](3);
         calls[0] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
@@ -236,7 +236,7 @@ contract RouterAuditGatesTest is RouterFixture {
      */
     function test_gate_N25_bridgeRefusesTheRouterAsTheFarSideRecipient() public {
         uint256 amountIn = 1_000e18;
-        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - _ceilFee(amountIn, router.OTHER_FEE_PPB());
         uint256 feeBefore = tokenIn.balanceOf(FEE_RECIPIENT);
 
         vm.startPrank(USER);
@@ -258,7 +258,7 @@ contract RouterAuditGatesTest is RouterFixture {
     ///         is the asymmetry `N25` is about, not a claim that self-routing is exotic.
     function test_control_N25_swapRefusesTheRouterAsRecipient() public {
         uint256 amountIn = 1_000e18;
-        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - _ceilFee(amountIn, router.OTHER_FEE_PPB());
 
         DeSpellRouter.OutSpec memory out = DeSpellRouter.OutSpec({
             token: address(tokenOut),
@@ -346,7 +346,7 @@ contract RouterAuditGatesTest is RouterFixture {
         // Built before `vm.expectRevert`, because the cheat code applies to the next external
         // call and `_approveAndSwap` reads the floor off the router to size the swap.
         DeSpellRouter.Call[] memory calls =
-            _approveAndSwap(amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB()));
+            _approveAndSwap(amountIn - _ceilFee(amountIn, router.OTHER_FEE_PPB()));
         DeSpellRouter.BridgeSpec memory spec = _bridgeSpec(madeUpDomain, address(dex), address(0));
 
         vm.startPrank(USER);
@@ -364,7 +364,7 @@ contract RouterAuditGatesTest is RouterFixture {
 
         // And with nothing stranded, the next caller takes away only its own output.
         uint256 second = 10e18;
-        uint256 secondRouted = second - _ceilFee(second, router.SWAP_FLOOR_PPB());
+        uint256 secondRouted = second - _ceilFee(second, router.OTHER_FEE_PPB());
         DeSpellRouter.OutSpec memory out = DeSpellRouter.OutSpec({
             token: address(tokenOut),
             recipient: USER2,
@@ -614,7 +614,7 @@ contract RouterAuditEdgeCaseTest is RouterFixture {
     function test_bridgeFromACallerThatCannotTakeItsRefundRevertsTheWholeRoute() public {
         AuditSilentCaller caller = new AuditSilentCaller(router);
         uint256 amountIn = 1_000e18;
-        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - _ceilFee(amountIn, router.OTHER_FEE_PPB());
         uint256 budget = 0.01 ether;
 
         tokenIn.mint(address(caller), amountIn);
@@ -644,7 +644,7 @@ contract RouterAuditEdgeCaseTest is RouterFixture {
     function test_control_bridgeFromTheSameCallerSucceedsWhenThereIsNoRefund() public {
         AuditSilentCaller caller = new AuditSilentCaller(router);
         uint256 amountIn = 1_000e18;
-        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - _ceilFee(amountIn, router.OTHER_FEE_PPB());
 
         tokenIn.mint(address(caller), amountIn);
         caller.approveRouter(address(tokenIn), amountIn);
@@ -816,7 +816,7 @@ contract RouterAuditEdgeCaseTest is RouterFixture {
      */
     function test_nativeFeeBudgetHasNoOnChainCeiling() public {
         uint256 amountIn = 1_000e18;
-        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - _ceilFee(amountIn, router.OTHER_FEE_PPB());
         uint256 absurdBudget = 100 ether;
 
         pool.setFeeRefundBps(10_000); // the pool keeps nothing
@@ -848,11 +848,14 @@ contract RouterAuditInvariantTest is RouterFixture {
 
     /// @dev Read once in `setUp`. Reading it inside a fuzz body is an external call per run.
     uint256 internal floorPpb;
+    /// @dev 브릿지 레그는 등급 표를 묻지 않는다. 같은 자산을 체인만 옮기므로 0.01% 한 줄이다.
+    uint256 internal bridgeFloorPpb;
     uint32 internal maxFeePpb;
 
     function setUp() public {
         _deployFixture();
-        floorPpb = router.SWAP_FLOOR_PPB();
+        floorPpb = router.OTHER_FEE_PPB();
+        bridgeFloorPpb = router.BRIDGE_FEE_PPB();
         maxFeePpb = router.MAX_FEE_PPB();
         tokenIn.mint(USER, 1e40);
         vm.deal(USER, 1e26);
@@ -865,8 +868,8 @@ contract RouterAuditInvariantTest is RouterFixture {
         uint256 amount = bound(uint256(amountSeed), 1, 1e30);
         uint32 rate = uint32(bound(uint256(rateSeed), 0, maxFeePpb));
 
-        uint256 effective = router.effectiveSwapRatePpb(rate);
-        uint256 fee = router.quoteSwapFee(amount, rate);
+        uint256 effective = router.effectiveSwapRatePpb(rate, address(tokenIn), address(tokenOut));
+        uint256 fee = router.quoteSwapFee(amount, rate, address(tokenIn), address(tokenOut));
 
         assertLe(fee, (amount * effective) / PPB + 1, "fee exceeded the rate by more than the rounding");
         assertGe(fee, (amount * effective) / PPB, "fee fell below the rate");
@@ -883,7 +886,7 @@ contract RouterAuditInvariantTest is RouterFixture {
     {
         uint256 amount = bound(uint256(amountSeed), 1e6, 1e24);
         uint32 rate = uint32(bound(uint256(rateSeed), 0, maxFeePpb));
-        uint256 routed = amount - _ceilFee(amount, router.effectiveSwapRatePpb(rate));
+        uint256 routed = amount - _ceilFee(amount, router.effectiveSwapRatePpb(rate, address(tokenIn), address(tokenOut)));
         vm.assume(routed != 0);
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](3);
@@ -976,7 +979,7 @@ contract RouterAuditInvariantTest is RouterFixture {
         uint256 refundBps = bound(uint256(refundSeed), 0, 10_000);
         uint256 budget = bound(uint256(budgetSeed), 0, 1e18);
 
-        uint256 fee = _ceilFee(amount, router.effectiveSwapRatePpb(rate));
+        uint256 fee = _ceilFee(amount, router.effectiveSwapRatePpb(rate, address(tokenIn), address(tokenOut)));
         uint256 routed = amount - fee;
         vm.assume(routed != 0);
         pool.setFeeRefundBps(refundBps);
@@ -1010,7 +1013,7 @@ contract RouterAuditInvariantTest is RouterFixture {
     ) public {
         uint256 amount = bound(uint256(amountSeed), 1e12, 1e21);
         uint256 budget = bound(uint256(budgetSeed), 0, 1e15);
-        uint256 fee = _ceilFee(amount, floorPpb);
+        uint256 fee = _ceilFee(amount, bridgeFloorPpb);
 
         uint256 balanceBefore = USER.balance;
         vm.recordLogs();
@@ -1184,7 +1187,7 @@ contract RouterAuditReentrancyTest is RouterFixture {
     function test_callerCannotReenterThroughItsOwnRefund() public {
         AuditReentrantCaller caller = new AuditReentrantCaller(router);
         uint256 amountIn = 1_000e18;
-        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - _ceilFee(amountIn, router.OTHER_FEE_PPB());
         uint256 budget = 0.01 ether;
         uint256 refund = (budget * 9_000) / 10_000;
 
@@ -1214,7 +1217,7 @@ contract RouterAuditReentrancyTest is RouterFixture {
     function test_control_theSameCallerGetsItsRefundWhenItDoesNotReenter() public {
         AuditReentrantCaller caller = new AuditReentrantCaller(router);
         uint256 amountIn = 1_000e18;
-        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - _ceilFee(amountIn, router.OTHER_FEE_PPB());
         uint256 budget = 0.01 ether;
 
         tokenIn.mint(address(caller), amountIn);
@@ -1254,7 +1257,7 @@ contract RouterAuditReentrancyTest is RouterFixture {
         // Every external read is hoisted above `vm.expectRevert`. A `router.X()` left inside
         // the call's argument list is itself the next call, and the cheat code lands on it.
         uint32 share = router.MAX_REFERRER_PPB();
-        uint256 fee = _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amountIn, router.OTHER_FEE_PPB());
         uint256 referrerAmount = (fee * uint256(share)) / PPB;
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
@@ -1291,7 +1294,7 @@ abstract contract CanonicalBase is RouterFixture {
 
     function _deployOrderFixture() internal {
         _deployFixture();
-        floorPpb = router.SWAP_FLOOR_PPB();
+        floorPpb = router.OTHER_FEE_PPB();
         tokenIn.mint(USER, 1e30);
         vm.deal(USER, 1e24);
 

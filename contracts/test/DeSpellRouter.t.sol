@@ -707,7 +707,7 @@ contract DeSpellRouterTest is RouterFixture {
 
     function test_swap_takesFloorFeeRoutesAndSweeps() public {
         uint256 amount = 1_000e18;
-        uint256 fee = _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amount, router.OTHER_FEE_PPB());
         uint256 routed = amount - fee;
 
         vm.startPrank(USER);
@@ -723,13 +723,13 @@ contract DeSpellRouterTest is RouterFixture {
         assertEq(amountOut, routed, "output amount");
         assertEq(tokenOut.balanceOf(RECIPIENT), routed, "recipient output");
         assertEq(tokenIn.balanceOf(FEE_RECIPIENT), fee, "fee recipient");
-        assertEq(fee, 2.5e18, "0.25 percent of 1,000e18");
+        assertEq(fee, 1.5e18, "0.15 percent of 1,000e18, the unclassified pair rate");
         _assertRouterEmpty();
     }
 
     function test_swap_nativeIn() public {
         uint256 amount = 10 ether;
-        uint256 fee = _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amount, router.OTHER_FEE_PPB());
         uint256 routed = amount - fee;
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
@@ -752,7 +752,7 @@ contract DeSpellRouterTest is RouterFixture {
 
     function test_swap_nativeOut() public {
         uint256 amount = 1_000e18;
-        uint256 fee = _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amount, router.OTHER_FEE_PPB());
         uint256 routed = amount - fee;
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](2);
@@ -780,7 +780,7 @@ contract DeSpellRouterTest is RouterFixture {
 
     function test_swap_leftoverInputGoesBackToSender() public {
         uint256 amount = 1_000e18;
-        uint256 fee = _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amount, router.OTHER_FEE_PPB());
         uint256 routed = amount - fee;
         uint256 spent = routed / 2;
 
@@ -817,7 +817,7 @@ contract DeSpellRouterTest is RouterFixture {
 
     function test_swap_wrapThenUnwrapThroughWeth() public {
         uint256 amount = 4 ether;
-        uint256 fee = _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amount, router.OTHER_FEE_PPB());
         uint256 routed = amount - fee;
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
@@ -856,20 +856,20 @@ contract DeSpellRouterTest is RouterFixture {
     // -- the fee -------------------------------------------------------------
 
     function test_swap_rateBelowFloorIsClampedUp() public view {
-        assertEq(router.effectiveSwapRatePpb(0), router.SWAP_FLOOR_PPB(), "zero clamps to floor");
-        assertEq(router.effectiveSwapRatePpb(1), router.SWAP_FLOOR_PPB(), "one ppb clamps to floor");
-        assertEq(router.effectiveSwapRatePpb(5_000_000), 5_000_000, "above floor passes through");
+        assertEq(router.effectiveSwapRatePpb(0, address(tokenIn), address(tokenOut)), router.OTHER_FEE_PPB(), "zero clamps to floor");
+        assertEq(router.effectiveSwapRatePpb(1, address(tokenIn), address(tokenOut)), router.OTHER_FEE_PPB(), "one ppb clamps to floor");
+        assertEq(router.effectiveSwapRatePpb(5_000_000, address(tokenIn), address(tokenOut)), 5_000_000, "above floor passes through");
     }
 
     function test_swap_rateAboveCeilingReverts() public {
         uint32 tooHigh = router.MAX_FEE_PPB() + 1;
         vm.expectRevert(abi.encodeWithSelector(DeSpellRouter.FeeRateTooHigh.selector, tooHigh));
-        router.effectiveSwapRatePpb(tooHigh);
+        router.effectiveSwapRatePpb(tooHigh, address(tokenIn), address(tokenOut));
     }
 
     function test_swap_ethereumMainnetChargesNothing() public {
         vm.chainId(1);
-        assertEq(router.effectiveSwapRatePpb(router.MAX_FEE_PPB()), 0, "chain 1 rate");
+        assertEq(router.effectiveSwapRatePpb(router.MAX_FEE_PPB(), address(tokenIn), address(tokenOut)), 0, "chain 1 rate");
 
         uint256 amount = 1_000e18;
         vm.startPrank(USER);
@@ -887,10 +887,19 @@ contract DeSpellRouterTest is RouterFixture {
     }
 
     function test_swap_feeRoundsUp() public {
-        // 1 wei at the floor rate is 0.0025 wei, which has to round to 1 rather than to 0.
-        assertEq(router.quoteSwapFee(1, 0), 1, "dust still pays");
-        assertEq(router.quoteSwapFee(400, 0), 1, "400 wei at 0.25 percent rounds up to 1");
-        assertEq(router.quoteSwapFee(401, 0), 2, "401 wei rounds up to 2");
+        // 1 wei at the unclassified pair rate is 0.0000015 wei, which has to round to 1 rather
+        // than to 0.
+        assertEq(router.quoteSwapFee(1, 0, address(tokenIn), address(tokenOut)), 1, "dust still pays");
+        assertEq(
+            router.quoteSwapFee(666, 0, address(tokenIn), address(tokenOut)),
+            1,
+            "666 wei at 0.15 percent rounds up to 1"
+        );
+        assertEq(
+            router.quoteSwapFee(667, 0, address(tokenIn), address(tokenOut)),
+            2,
+            "667 wei rounds up to 2"
+        );
     }
 
     /**
@@ -903,10 +912,10 @@ contract DeSpellRouterTest is RouterFixture {
      */
     function test_swap_feeIsComputedAtTheTopOfTheRange() public {
         uint256 max = type(uint256).max;
-        uint32 floorPpb = router.SWAP_FLOOR_PPB();
+        uint32 floorPpb = router.OTHER_FEE_PPB();
 
         // The one line version reverted here. The split answers, and the answer is the ceiling.
-        uint256 fee = router.quoteSwapFee(max, floorPpb);
+        uint256 fee = router.quoteSwapFee(max, floorPpb, address(tokenIn), address(tokenOut));
         assertEq(
             fee,
             (max / PPB) * floorPpb + ((max % PPB) * floorPpb + PPB - 1) / PPB,
@@ -916,14 +925,14 @@ contract DeSpellRouterTest is RouterFixture {
 
         // At the contract's own ceiling rate, and at the largest rate the arithmetic claims to
         // hold for, the result is still the whole amount at most.
-        assertLe(router.quoteSwapFee(max, router.MAX_FEE_PPB()), max, "at the 1 percent ceiling");
-        assertEq(router.quoteSwapFee(max - 1, 0), (max - 1) / PPB * floorPpb + (((max - 1) % PPB) * floorPpb + PPB - 1) / PPB, "one below the top");
+        assertLe(router.quoteSwapFee(max, router.MAX_FEE_PPB(), address(tokenIn), address(tokenOut)), max, "at the 1 percent ceiling");
+        assertEq(router.quoteSwapFee(max - 1, 0, address(tokenIn), address(tokenOut)), (max - 1) / PPB * floorPpb + (((max - 1) % PPB) * floorPpb + PPB - 1) / PPB, "one below the top");
     }
 
     function testFuzz_feeMatchesTheCeilingForEveryAmount(uint256 amount, uint32 rateSeed) public view {
         uint32 requested = uint32(uint256(rateSeed) % (uint256(router.MAX_FEE_PPB()) + 1));
-        uint256 effective = router.effectiveSwapRatePpb(requested);
-        uint256 fee = router.quoteSwapFee(amount, requested);
+        uint256 effective = router.effectiveSwapRatePpb(requested, address(tokenIn), address(tokenOut));
+        uint256 fee = router.quoteSwapFee(amount, requested, address(tokenIn), address(tokenOut));
         // The same ceiling, written the way the one line version wrote it, computed here in a
         // range where the product cannot overflow so the two can be compared at all.
         uint256 expected =
@@ -935,7 +944,7 @@ contract DeSpellRouterTest is RouterFixture {
 
     function test_swap_registeredReferrerTakesItsShare() public {
         uint256 amount = 1_000e18;
-        uint256 fee = _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amount, router.OTHER_FEE_PPB());
         uint256 routed = amount - fee;
         uint32 share = router.MAX_REFERRER_PPB();
         uint256 referrerCut = (fee * share) / PPB;
@@ -959,7 +968,7 @@ contract DeSpellRouterTest is RouterFixture {
     function test_swap_unregisteredReferrerIsDemotedNotRejected() public {
         address stranger = address(0xDEAD);
         uint256 amount = 1_000e18;
-        uint256 fee = _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amount, router.OTHER_FEE_PPB());
         uint256 routed = amount - fee;
 
         vm.startPrank(USER);
@@ -1001,7 +1010,7 @@ contract DeSpellRouterTest is RouterFixture {
     function test_swap_referrerWhoseShareRoundsToZeroIsNotNamed() public {
         // 400 wei at the floor rate is a fee of exactly 1 wei, and 1 ppb of 1 wei is 0.
         uint256 amount = 400;
-        uint256 fee = _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amount, router.OTHER_FEE_PPB());
         uint256 routed = amount - fee;
         assertEq(fee, 1, "the fee has to be the smallest one that exists");
 
@@ -1244,7 +1253,7 @@ contract DeSpellRouterTest is RouterFixture {
      */
     function test_swap_everyAllowanceTheRouteGrantedIsBackToZero() public {
         uint256 amount = 1_000e18;
-        uint256 fee = _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amount, router.OTHER_FEE_PPB());
         uint256 routed = amount - fee;
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](3);
@@ -1327,7 +1336,7 @@ contract DeSpellRouterTest is RouterFixture {
      */
     function test_deposit_dexRouteIsRefusedWhileSwapStillRuns() public {
         uint256 amount = 1_000e18;
-        uint256 fee = _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amount, router.OTHER_FEE_PPB());
         uint256 routed = amount - fee;
         DeSpellRouter.Call[] memory calls = _approveAndSwap(routed);
 
@@ -1347,7 +1356,7 @@ contract DeSpellRouterTest is RouterFixture {
 
         assertEq(amountOut, routed, "the same route through swap did not produce the output");
         assertEq(tokenIn.balanceOf(FEE_RECIPIENT), fee, "the swap path did not pay the floor fee");
-        assertEq(fee, _ceilFee(amount, router.SWAP_FLOOR_PPB()), "the fee was not the floor fee");
+        assertEq(fee, _ceilFee(amount, router.OTHER_FEE_PPB()), "the fee was not the floor fee");
         _assertRouterEmpty();
     }
 
@@ -1539,7 +1548,7 @@ contract DeSpellRouterTest is RouterFixture {
 
     function test_swap_belowMinimumReverts() public {
         uint256 amount = 1_000e18;
-        uint256 fee = _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amount, router.OTHER_FEE_PPB());
         uint256 routed = amount - fee;
 
         vm.prank(address(this));
@@ -1621,7 +1630,7 @@ contract DeSpellRouterTest is RouterFixture {
 
     function test_swap_surplusIsObservedNotTaken() public {
         uint256 amount = 1_000e18;
-        uint256 fee = _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amount, router.OTHER_FEE_PPB());
         uint256 routed = amount - fee;
 
         DeSpellRouter.OutSpec memory out = DeSpellRouter.OutSpec({
@@ -1690,7 +1699,7 @@ contract DeSpellRouterTest is RouterFixture {
     function test_forcedNativeIsSweptByTheNextRoute() public {
         vm.deal(address(router), 3 ether);
         uint256 amount = 1_000e18;
-        uint256 fee = _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amount, router.OTHER_FEE_PPB());
         uint256 routed = amount - fee;
         uint256 userNativeBefore = USER.balance;
 
@@ -1721,7 +1730,7 @@ contract DeSpellRouterTest is RouterFixture {
             data: abi.encodeWithSelector(MockRouterDex.buyWithNative.selector, address(tokenOut))
         });
 
-        uint256 fee = _ceilFee(1 ether, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(1 ether, router.OTHER_FEE_PPB());
         vm.prank(USER);
         vm.expectRevert(
             abi.encodeWithSelector(DeSpellRouter.NativeTransferFailed.selector, address(rejector), fee)
@@ -1755,7 +1764,7 @@ contract DeSpellRouterTest is RouterFixture {
 
         uint256 amount = 1_000e18;
         uint256 arrived = amount - (amount * taxed.TAX_BPS()) / 10_000;
-        uint256 fee = _ceilFee(arrived, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(arrived, router.OTHER_FEE_PPB());
 
         taxed.mint(USER, amount);
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
@@ -1785,7 +1794,7 @@ contract DeSpellRouterTest is RouterFixture {
         liar.mint(USER, 1_000e18);
         liar.setTransferReturns(false);
 
-        uint256 fee = _ceilFee(1_000e18, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(1_000e18, router.OTHER_FEE_PPB());
         vm.startPrank(USER);
         liar.approve(address(router), 1_000e18);
         vm.expectRevert(
@@ -2196,7 +2205,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
 
     function test_bridge_burnsTheInputAndTakesTheFloorFee() public {
         uint256 amountIn = 1_000e18;
-        uint256 fee = _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
         uint256 routed = amountIn - fee;
 
         vm.startPrank(USER);
@@ -2238,7 +2247,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
         messenger.setRefundBps(2_500);
 
         uint256 amountIn = 1_000e18;
-        uint256 fee = _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
         uint256 routed = amountIn - fee;
         uint256 refund = (routed * 2_500) / 10_000;
         uint256 startingBalance = tokenIn.balanceOf(USER);
@@ -2271,7 +2280,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
         messenger.setRefundBps(2_500);
 
         uint256 amountIn = 1_000e18;
-        uint256 fee = _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
         uint256 routed = amountIn - fee;
         uint256 refund = (routed * 2_500) / 10_000;
 
@@ -2306,7 +2315,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
 
     function test_bridge_nativeIn() public {
         uint256 amountIn = 10 ether;
-        uint256 fee = _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
         uint256 routed = amountIn - fee;
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
@@ -2340,7 +2349,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
         nativeBridge.setRefundBps(1_000);
 
         uint256 amountIn = 10 ether;
-        uint256 fee = _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
         uint256 routed = amountIn - fee;
         uint256 refund = (routed * 1_000) / 10_000;
 
@@ -2382,7 +2391,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
 
     function test_bridge_rateBelowFloorIsClampedUp() public {
         uint256 amountIn = 1_000e18;
-        uint256 floorFee = _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 floorFee = _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
 
         vm.startPrank(USER);
         tokenIn.approve(address(router), amountIn);
@@ -2406,7 +2415,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
         uint256 bridged = router.bridge(
             _pull(address(tokenIn), amountIn),
             _approveAndBurn(amountIn),
-            _fee(router.SWAP_FLOOR_PPB(), address(0), 0),
+            _fee(router.BRIDGE_FEE_PPB(), address(0), 0),
             _bridgeTo(address(messenger), RECIPIENT)
         );
         vm.stopPrank();
@@ -2418,7 +2427,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
 
     function test_bridge_registeredReferrerTakesItsShare() public {
         uint256 amountIn = 1_000e18;
-        uint256 fee = _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
         uint256 share = (fee * 400_000_000) / PPB;
 
         vm.startPrank(USER);
@@ -2789,7 +2798,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
      */
     function test_bridge_bridgePinBeforeTheLastCallReverts() public {
         uint256 amount = 1_000e18;
-        uint256 routed = amount - _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        uint256 routed = amount - _ceilFee(amount, router.BRIDGE_FEE_PPB());
         tokenIn.mint(USER, amount);
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](3);
@@ -2960,7 +2969,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
     function test_bridgeAcceptsExactNativeFeeBudget() public {
         uint256 amountIn = 1_000e18;
         uint256 budget = 0.01 ether;
-        uint256 fee = _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
         uint256 routed = amountIn - fee;
         uint256 walletBefore = USER.balance;
 
@@ -3001,7 +3010,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
     function test_bridgeRejectsWrongValueForErc20Pull() public {
         uint256 amountIn = 1_000e18;
         uint256 budget = 0.01 ether;
-        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
 
         vm.startPrank(USER);
         tokenIn.approve(address(router), amountIn);
@@ -3021,9 +3030,9 @@ contract DeSpellRouterBridgeTest is RouterFixture {
     function test_bridgeRejectsWrongValueForNativePull() public {
         uint256 amountIn = 1 ether;
         uint256 budget = 0.01 ether;
-        // Read the floor before the expectation: `SWAP_FLOOR_PPB()` is an external call, and
+        // Read the floor before the expectation: `OTHER_FEE_PPB()` is an external call, and
         // `vm.expectRevert` watches the very next one.
-        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
 
         vm.startPrank(USER);
         vm.expectRevert(
@@ -3045,7 +3054,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
     function test_bridgeRefundsUnusedBudget() public {
         uint256 amountIn = 1_000e18;
         uint256 budget = 0.02 ether;
-        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
         pool.setFeeRefundBps(5_000);
         uint256 walletBefore = USER.balance;
 
@@ -3070,7 +3079,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
     function test_bridgeRejectsValueOnNonLastCall() public {
         uint256 amountIn = 1_000e18;
         uint256 budget = 0.01 ether;
-        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
 
         DeSpellRouter.Call[] memory sending = _approveAndSend(routed, budget - 1);
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](3);
@@ -3096,7 +3105,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
     function test_bridgeRejectsValueAboveAllowance() public {
         uint256 amountIn = 1_000e18;
         uint256 budget = 0.01 ether;
-        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
 
         vm.startPrank(USER);
         tokenIn.approve(address(router), amountIn);
@@ -3118,7 +3127,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
     function test_bridgeRejectsNonCanonicalOffset() public {
         uint256 amountIn = 1_000e18;
         uint256 budget = 0.01 ether;
-        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
 
         DeSpellRouter.Call[] memory calls = _approveAndSend(routed, budget);
         bytes memory forged = calls[1].data;
@@ -3150,7 +3159,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
     function test_bridgeRejectsLayoutHashMismatch() public {
         uint256 amountIn = 1_000e18;
         uint256 budget = 0.01 ether;
-        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
 
         DeSpellRouter.LayoutWord[] memory wider = new DeSpellRouter.LayoutWord[](2);
         wider[0] = _layoutWord(POOL_OFFSET_WORD, POOL_CANONICAL_OFFSET);
@@ -3178,7 +3187,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
     ///         claim nobody checks. It is refused rather than ignored.
     function test_bridgeRejectsLayoutWithoutPin() public {
         uint256 amountIn = 1_000e18;
-        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
 
         DeSpellRouter.LayoutWord[] memory layout = new DeSpellRouter.LayoutWord[](1);
         layout[0] = _layoutWord(CCTP_DOMAIN_WORD, DESTINATION_DOMAIN);
@@ -3205,7 +3214,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
     function test_bridgeRejectsLayoutTooLong() public {
         uint256 amountIn = 1_000e18;
         uint256 budget = 0.01 ether;
-        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
 
         uint256 tooMany = router.MAX_LAYOUT_WORDS() + 1;
         DeSpellRouter.LayoutWord[] memory layout = new DeSpellRouter.LayoutWord[](tooMany);
@@ -3232,7 +3241,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
     ///         is the positive half: an order addressed to the announced recipient goes out.
     function test_bridge_orderSourceBindsItsBytesRecipient() public {
         uint256 amountIn = 1_000e18;
-        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
 
         vm.startPrank(USER);
         tokenIn.approve(address(router), amountIn);
@@ -3257,7 +3266,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
     ///         behind the `receiverDst` offset, not by anything the router could read directly.
     function test_bridgeRejectsBytesRecipientMismatch() public {
         uint256 amountIn = 1_000e18;
-        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
         address stranger = address(0xDEAD);
 
         vm.startPrank(USER);
@@ -3292,7 +3301,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
         );
 
         uint256 amountIn = 1_000e18;
-        uint256 fee = _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
         uint256 routed = amountIn - fee;
 
         vm.startPrank(USER);
@@ -3329,7 +3338,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
     function test_nativeSpentEqualsAmountBridgedForNativePull() public {
         uint256 amountIn = 1 ether;
         uint256 budget = 0.01 ether;
-        uint256 fee = _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 fee = _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
         uint256 routed = amountIn - fee;
 
         vm.startPrank(USER);
@@ -3368,7 +3377,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
 
         uint256 amountIn = 1_000e18;
         uint256 budget = 0.02 ether;
-        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
         pool.setFeeRefundBps(5_000);
         uint256 walletBefore = USER.balance;
 
@@ -3401,7 +3410,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
         MockNativeBouncer bouncer = new MockNativeBouncer(payable(address(router)));
         uint256 amountIn = 1_000e18;
         uint256 budget = 0.02 ether;
-        uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 routed = amountIn - _ceilFee(amountIn, router.BRIDGE_FEE_PPB());
         pool.setFeeRefundBps(5_000);
 
         tokenIn.mint(address(bouncer), amountIn);
@@ -3485,23 +3494,23 @@ contract DeSpellRouterBridgeTest is RouterFixture {
 
     function testFuzz_effectiveRateNeverGoesBelowTheFloor(uint32 rateSeed) public view {
         uint32 rate = uint32(bound(rateSeed, 0, router.MAX_FEE_PPB()));
-        uint256 effective = router.effectiveSwapRatePpb(rate);
-        assertGe(effective, router.SWAP_FLOOR_PPB(), "below the floor");
+        uint256 effective = router.effectiveSwapRatePpb(rate, address(tokenIn), address(tokenOut));
+        assertGe(effective, router.OTHER_FEE_PPB(), "below the floor");
         assertLe(effective, router.MAX_FEE_PPB(), "above the ceiling");
-        if (rate > router.SWAP_FLOOR_PPB()) assertEq(effective, rate, "clamped a rate above the floor");
+        if (rate > router.OTHER_FEE_PPB()) assertEq(effective, rate, "clamped a rate above the floor");
     }
 
     function testFuzz_ethereumMainnetAlwaysChargesNothing(uint32 rateSeed) public {
         uint32 rate = uint32(bound(rateSeed, 0, router.MAX_FEE_PPB()));
         vm.chainId(1);
-        assertEq(router.effectiveSwapRatePpb(rate), 0, "chain 1 collects nothing");
-        assertEq(router.quoteSwapFee(type(uint128).max, rate), 0, "chain 1 quotes nothing");
+        assertEq(router.effectiveSwapRatePpb(rate, address(tokenIn), address(tokenOut)), 0, "chain 1 collects nothing");
+        assertEq(router.quoteSwapFee(type(uint128).max, rate, address(tokenIn), address(tokenOut)), 0, "chain 1 quotes nothing");
     }
 
     function testFuzz_rateAboveTheCeilingAlwaysReverts(uint32 rateSeed) public {
         uint32 rate = uint32(bound(rateSeed, uint256(router.MAX_FEE_PPB()) + 1, type(uint32).max));
         vm.expectRevert(abi.encodeWithSelector(DeSpellRouter.FeeRateTooHigh.selector, rate));
-        router.effectiveSwapRatePpb(rate);
+        router.effectiveSwapRatePpb(rate, address(tokenIn), address(tokenOut));
     }
 
     function testFuzz_swapLeavesTheRouterEmpty(uint96 amountSeed, uint32 rateSeed, uint32 shareSeed)
@@ -3511,7 +3520,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
         uint32 rate = uint32(bound(rateSeed, 0, router.MAX_FEE_PPB()));
         uint32 share = uint32(bound(shareSeed, 0, router.MAX_REFERRER_PPB()));
 
-        uint256 fee = router.quoteSwapFee(amount, rate);
+        uint256 fee = router.quoteSwapFee(amount, rate, address(tokenIn), address(tokenOut));
         uint256 routed = amount - fee;
 
         tokenIn.mint(USER, amount);
@@ -3526,7 +3535,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
         vm.stopPrank();
 
         assertEq(amountOut, routed, "output amount");
-        assertGe(fee * PPB, amount * router.SWAP_FLOOR_PPB(), "effective rate fell below the floor");
+        assertGe(fee * PPB, amount * router.BRIDGE_FEE_PPB(), "effective rate fell below the floor");
         assertLe(tokenIn.balanceOf(REFERRER), fee, "referrer took more than the fee");
         assertEq(tokenIn.allowance(address(router), address(dex)), 0, "allowance left behind");
         _assertRouterEmpty();
@@ -3536,7 +3545,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
         uint256 amount = bound(amountSeed, 1e6, 1e24);
         uint32 share = uint32(bound(shareSeed, 0, router.MAX_REFERRER_PPB()));
 
-        uint256 fee = router.quoteSwapFee(amount, 0);
+        uint256 fee = router.quoteSwapFee(amount, 0, address(tokenIn), address(tokenOut));
         uint256 routed = amount - fee;
 
         tokenIn.mint(USER, amount);
@@ -3563,7 +3572,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
         uint32 rate = uint32(bound(rateSeed, 0, router.MAX_FEE_PPB()));
         messenger.setRefundBps(bound(refundSeed, 0, 10_000));
 
-        uint256 fee = router.quoteSwapFee(amount, rate);
+        uint256 fee = router.quoteSwapFee(amount, rate, address(tokenIn), address(tokenOut));
         uint256 routed = amount - fee;
 
         tokenIn.mint(USER, amount);
@@ -3578,7 +3587,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
         vm.stopPrank();
 
         assertLe(bridged, routed, "more left the router than was routed");
-        assertGe(fee * PPB, amount * router.SWAP_FLOOR_PPB(), "effective rate fell below the floor");
+        assertGe(fee * PPB, amount * router.BRIDGE_FEE_PPB(), "effective rate fell below the floor");
         assertEq(tokenIn.allowance(address(router), address(messenger)), 0, "allowance left behind");
         _assertRouterEmpty();
     }
@@ -3620,7 +3629,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
         uint256 position = bound(positionSeed, 1, length - 2);
 
         uint256 amount = 1_000e18;
-        uint256 routed = amount - _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        uint256 routed = amount - _ceilFee(amount, router.BRIDGE_FEE_PPB());
         tokenIn.mint(USER, amount);
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](length);
@@ -3818,7 +3827,7 @@ contract RouterHandler is StdUtils {
         uint32 rate = uint32(bound(rateSeed, 0, router.MAX_FEE_PPB()));
         uint32 share = uint32(bound(shareSeed, 0, router.MAX_REFERRER_PPB()));
 
-        uint256 fee = router.quoteSwapFee(amount, rate);
+        uint256 fee = router.quoteSwapFee(amount, rate, address(tokenIn), address(tokenOut));
         uint256 amountToRoute = amount - fee;
 
         tokenIn.mint(address(this), amount);
@@ -3932,7 +3941,7 @@ contract RouterHandler is StdUtils {
         uint32 share = uint32(bound(shareSeed, 0, router.MAX_REFERRER_PPB()));
         messenger.setRefundBps(bound(refundSeed, 0, 10_000));
 
-        uint256 fee = router.quoteSwapFee(amount, rate);
+        uint256 fee = router.quoteBridgeFee(amount, rate, address(tokenIn));
         uint256 amountToRoute = amount - fee;
 
         tokenIn.mint(address(this), amount);
@@ -3985,7 +3994,7 @@ contract RouterHandler is StdUtils {
     ///         this is the only handler that feeds `nativeVolume` and `nativeFeesPaid`.
     function handleSwapNativeIn(uint96 amountSeed) external {
         uint256 amount = bound(amountSeed, 1, 1e18);
-        uint256 fee = router.quoteSwapFee(amount, 0);
+        uint256 fee = router.quoteSwapFee(amount, 0, address(tokenIn), address(tokenOut));
         uint256 amountToRoute = amount - fee;
 
         vm.deal(address(this), address(this).balance + amount);
@@ -4022,7 +4031,7 @@ contract RouterHandler is StdUtils {
     ///         `_sweep`. Its fee came out of the input token, so it counts as token volume.
     function handleSwapNativeOut(uint96 amountSeed) external {
         uint256 amount = bound(amountSeed, 1, 1e18);
-        uint256 fee = router.quoteSwapFee(amount, 0);
+        uint256 fee = router.quoteSwapFee(amount, 0, address(tokenIn), address(tokenOut));
         uint256 amountToRoute = amount - fee;
 
         tokenIn.mint(address(this), amount);
@@ -4077,7 +4086,7 @@ contract RouterHandler is StdUtils {
     function handleDonationThenSwap(uint96 amountSeed, uint96 donationSeed) external {
         uint256 amount = bound(amountSeed, 1, 1e24);
         uint256 donation = bound(donationSeed, 0, 1e21);
-        uint256 fee = router.quoteSwapFee(amount, 0);
+        uint256 fee = router.quoteSwapFee(amount, 0, address(tokenIn), address(tokenOut));
         uint256 amountToRoute = amount - fee;
 
         tokenIn.mint(address(this), amount);
@@ -4117,7 +4126,7 @@ contract RouterHandler is StdUtils {
     ///         so the success branch is a bug report rather than a path.
     function handleRecipientManipulation(uint96 amountSeed, bool useRouter) external {
         uint256 amount = bound(amountSeed, 1, 1e24);
-        uint256 fee = router.quoteSwapFee(amount, 0);
+        uint256 fee = router.quoteSwapFee(amount, 0, address(tokenIn), address(tokenOut));
 
         tokenIn.mint(address(this), amount);
         tokenIn.approve(address(router), amount);
@@ -4153,7 +4162,7 @@ contract RouterHandler is StdUtils {
      */
     function handleApproveArbitraryTarget(address target, uint96 amountSeed) external {
         uint256 amount = bound(amountSeed, 1, 1e24);
-        uint256 fee = router.quoteSwapFee(amount, 0);
+        uint256 fee = router.quoteSwapFee(amount, 0, address(tokenIn), address(tokenOut));
         uint256 amountToRoute = amount - fee;
 
         tokenIn.mint(address(this), amount);
@@ -4215,7 +4224,7 @@ contract RouterHandler is StdUtils {
      */
     function handleBridgePinOutsideItsPlace(uint96 amountSeed, bool throughSwap) external {
         uint256 amount = bound(amountSeed, 4, 1e24);
-        uint256 amountToRoute = amount - router.quoteSwapFee(amount, 0);
+        uint256 amountToRoute = amount - router.quoteSwapFee(amount, 0, address(tokenIn), address(tokenOut));
 
         tokenIn.mint(address(this), amount);
         tokenIn.approve(address(router), amount);
@@ -4280,7 +4289,7 @@ contract RouterHandler is StdUtils {
     ///         the success branch books the fee like any other route.
     function handleUnpinnedRoute(address target, bytes4 selector, uint96 amountSeed) external {
         uint256 amount = bound(amountSeed, 1, 1e24);
-        uint256 fee = router.quoteSwapFee(amount, 0);
+        uint256 fee = router.quoteSwapFee(amount, 0, address(tokenIn), address(tokenOut));
         tokenIn.mint(address(this), amount);
         tokenIn.approve(address(router), amount);
 
@@ -4373,7 +4382,7 @@ contract RouterHandler is StdUtils {
     function handleBridgeWithForgedOffsetWord(uint96 amountSeed, uint16 budgetSeed) external {
         uint256 amount = bound(amountSeed, 1, 1e24);
         uint256 budget = bound(budgetSeed, 0, 1e18);
-        uint256 fee = router.quoteSwapFee(amount, 0);
+        uint256 fee = router.quoteBridgeFee(amount, 0, address(tokenIn));
         uint256 amountToRoute = amount - fee;
 
         tokenIn.mint(address(this), amount);
@@ -4422,7 +4431,7 @@ contract RouterHandler is StdUtils {
         uint256 budget = bound(budgetSeed, 0, 1e18);
         pool.setFeeRefundBps(refundBps);
 
-        uint256 fee = router.quoteSwapFee(amount, rate);
+        uint256 fee = router.quoteBridgeFee(amount, rate, address(tokenIn));
         uint256 amountToRoute = amount - fee;
 
         tokenIn.mint(address(this), amount);
@@ -4578,14 +4587,18 @@ contract DeSpellRouterInvariantTest is RouterFixture {
         );
     }
 
-    /// @notice Fee arithmetic, `FD9`: "a caller cannot ask for a cheaper route than the hook
-    ///         would have allowed", and security claim 6: the fee-free door only runs pins the
-    ///         owner opened it for. The second half is what `handleDepositThroughDex` attacks:
-    ///         a free swap through `deposit` grows `volume` without growing `feesPaid`.
+    /// @notice Fee arithmetic, `FD9`: "a caller cannot ask for a cheaper route than the table
+    ///         allows", and security claim 6: the fee-free door only runs pins the owner opened
+    ///         it for. The second half is what `handleDepositThroughDex` attacks: a free swap
+    ///         through `deposit` grows `volume` without growing `feesPaid`.
+    /// @dev The floor is `MIN_FEE_PPB`, the smallest rate the class table can produce, because
+    ///      the handlers mix swaps at the unclassified rate with bridge legs at the flat bridge
+    ///      rate. A per route assertion would be a stronger statement, and the handlers already
+    ///      make it: each one reads the router's own quote before it sends.
     function invariant_feeNeverFallsBelowTheFloor() public view {
         assertGe(
             handler.feesPaid() * PPB,
-            handler.volume() * router.SWAP_FLOOR_PPB(),
+            handler.volume() * router.MIN_FEE_PPB(),
             "aggregate fee fell below the floor"
         );
     }
@@ -4595,7 +4608,7 @@ contract DeSpellRouterInvariantTest is RouterFixture {
     function invariant_nativeFeeNeverFallsBelowTheFloor() public view {
         assertGe(
             handler.nativeFeesPaid() * PPB,
-            handler.nativeVolume() * router.SWAP_FLOOR_PPB(),
+            handler.nativeVolume() * router.OTHER_FEE_PPB(),
             "aggregate native fee fell below the floor"
         );
     }

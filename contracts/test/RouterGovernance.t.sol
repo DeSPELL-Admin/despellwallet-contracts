@@ -413,7 +413,7 @@ contract RouterInputCapTest is RouterFixture {
     }
 
     function _swap(uint256 amount) private {
-        uint256 routed = amount - _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        uint256 routed = amount - _ceilFee(amount, router.OTHER_FEE_PPB());
         vm.startPrank(USER);
         tokenIn.approve(address(router), amount);
         router.swap(
@@ -472,7 +472,7 @@ contract RouterInputCapTest is RouterFixture {
         vm.stopPrank();
 
         _swap(1_000e18);
-        assertEq(tokenOut.balanceOf(RECIPIENT), 1_000e18 - 2.5e18, "the ceiling itself routes");
+        assertEq(tokenOut.balanceOf(RECIPIENT), 1_000e18 - 1.5e18, "the ceiling itself routes");
     }
 
     function test_theNativeCapIsKeyedByTheZeroAddress() public {
@@ -483,7 +483,7 @@ contract RouterInputCapTest is RouterFixture {
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
         calls[0] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(dex),
-            value: 1 ether - _ceilFee(1 ether, router.SWAP_FLOOR_PPB()),
+            value: 1 ether - _ceilFee(1 ether, router.OTHER_FEE_PPB()),
             data: abi.encodeWithSelector(MockRouterDex.buyWithNative.selector, address(tokenOut))
         });
         vm.prank(USER);
@@ -656,7 +656,7 @@ contract RouterInputCapTest is RouterFixture {
         router.setCapsEnforced(false);
         _swap(1_000e18);
         assertEq(tokenIn.balanceOf(address(router)), 0, "the router kept nothing");
-        assertEq(tokenOut.balanceOf(RECIPIENT), 1_000e18 - 2.5e18, "and the route ran");
+        assertEq(tokenOut.balanceOf(RECIPIENT), 1_000e18 - 1.5e18, "and the route ran");
     }
 
     function test_cancellingTheDisableProposalIsOwnerOnly() public {
@@ -688,7 +688,7 @@ contract RouterInputCapTest is RouterFixture {
         router.setInputCap(address(tokenIn), cap);
 
         uint256 before = tokenIn.balanceOf(USER);
-        uint256 routed = amount - _ceilFee(amount, router.SWAP_FLOOR_PPB());
+        uint256 routed = amount - _ceilFee(amount, router.OTHER_FEE_PPB());
         vm.startPrank(USER);
         tokenIn.approve(address(router), amount);
         try router.swap(
@@ -779,7 +779,7 @@ contract RouterSwapPathLayoutTest is RouterFixture {
         view
         returns (DeSpellRouter.Call[] memory calls)
     {
-        uint256 routed = 1_000e18 - _ceilFee(1_000e18, router.SWAP_FLOOR_PPB());
+        uint256 routed = 1_000e18 - _ceilFee(1_000e18, router.OTHER_FEE_PPB());
         calls = new DeSpellRouter.Call[](3);
         calls[0] = DeSpellRouter.Call({
             target: address(tokenIn),
@@ -799,7 +799,7 @@ contract RouterSwapPathLayoutTest is RouterFixture {
     }
 
     function _swap(DeSpellRouter.Call[] memory calls) internal {
-        uint256 routed = 1_000e18 - _ceilFee(1_000e18, router.SWAP_FLOOR_PPB());
+        uint256 routed = 1_000e18 - _ceilFee(1_000e18, router.OTHER_FEE_PPB());
         vm.startPrank(USER);
         tokenIn.approve(address(router), 1_000e18);
         router.swap(
@@ -819,7 +819,7 @@ contract RouterSwapPathLayoutTest is RouterFixture {
     }
 
     function test_gate_aForgedSpenderIsRefusedOnChain() public {
-        // Built before `vm.expectRevert`: `_route` reads `SWAP_FLOOR_PPB` off the router, and
+        // Built before `vm.expectRevert`: `_route` reads `OTHER_FEE_PPB` off the router, and
         // an external call between the cheat code and the call under test consumes it.
         DeSpellRouter.Call[] memory calls = _route(OTHER_ROUTER, _permit2Layout());
         vm.startPrank(USER);
@@ -994,5 +994,255 @@ contract RouterSwapPathLayoutTest is RouterFixture {
             })
         );
         vm.stopPrank();
+    }
+}
+
+/**
+ * @notice The class based fee table and the per token fee cap.
+ * @dev Founder decision 2026-09-15, the sixth item. One rate for every trade was too high for a
+ *      stablecoin pair, whose whole spread is a few basis points, and too low for the long tail.
+ *      The owner classifies tokens, the classes carry the rates, and a pair takes the **worse**
+ *      of its two classes: taking the better one would let anyone buy the stable rate for any
+ *      token by pairing it with USDC.
+ *
+ *      Neither the table nor the caps wait out `PIN_ACTIVATION_DELAY`. Only pins and input caps
+ *      do. A rate cannot reach a balance the route was not already moving, it is bounded above
+ *      by `MAX_FEE_PPB` and below by the caller's own `minAmount`, and making it wait would put
+ *      a day's delay on lowering a price for users as well as on raising one.
+ */
+contract RouterFeeClassTest is RouterFixture {
+    function setUp() public {
+        _deployFixture();
+        tokenIn.mint(USER, 1e30);
+        vm.deal(USER, 1e24);
+    }
+
+    function _classify(address token, DeSpellRouter.TokenClass tokenClass) private {
+        vm.prank(OWNER);
+        router.setTokenClass(token, tokenClass);
+    }
+
+    function _swap(uint256 amount, uint32 ratePpb, address referrer, uint32 sharePpb) private {
+        uint256 routed = amount - router.quoteSwapFee(amount, ratePpb, address(tokenIn), address(tokenOut));
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), amount);
+        router.swap(
+            _pull(address(tokenIn), amount),
+            _approveAndSwap(routed),
+            _fee(ratePpb, referrer, sharePpb),
+            _out(address(tokenOut), routed)
+        );
+        vm.stopPrank();
+    }
+
+    function test_theFounderRatesAreTheConstants() public view {
+        assertEq(router.STABLE_FEE_PPB(), 100_000, "stable is 0.01 percent");
+        assertEq(router.MAJOR_FEE_PPB(), 500_000, "major is 0.05 percent");
+        assertEq(router.OTHER_FEE_PPB(), 1_500_000, "other is 0.15 percent");
+        assertEq(router.BRIDGE_FEE_PPB(), 100_000, "a bridge leg is 0.01 percent");
+        assertEq(router.MIN_FEE_PPB(), router.STABLE_FEE_PPB(), "the floor is the cheapest class");
+    }
+
+    function test_aPairTakesTheWorseOfItsTwoClasses() public {
+        // Unclassified on both sides is the default and the most expensive.
+        assertEq(
+            router.classRatePpb(address(tokenIn), address(tokenOut)),
+            router.OTHER_FEE_PPB(),
+            "two unclassified tokens"
+        );
+
+        _classify(address(tokenIn), DeSpellRouter.TokenClass.Stable);
+        assertEq(
+            router.classRatePpb(address(tokenIn), address(tokenOut)),
+            router.OTHER_FEE_PPB(),
+            "stable paired with an unclassified token is still other"
+        );
+
+        _classify(address(tokenOut), DeSpellRouter.TokenClass.Major);
+        assertEq(
+            router.classRatePpb(address(tokenIn), address(tokenOut)),
+            router.MAJOR_FEE_PPB(),
+            "stable with major is major"
+        );
+        assertEq(
+            router.classRatePpb(address(tokenOut), address(tokenIn)),
+            router.MAJOR_FEE_PPB(),
+            "and the order of the two does not matter"
+        );
+
+        _classify(address(tokenOut), DeSpellRouter.TokenClass.Stable);
+        assertEq(
+            router.classRatePpb(address(tokenIn), address(tokenOut)),
+            router.STABLE_FEE_PPB(),
+            "stable with stable is stable"
+        );
+    }
+
+    function test_theClassRateIsWhatTheRouteActuallyPays() public {
+        _classify(address(tokenIn), DeSpellRouter.TokenClass.Stable);
+        _classify(address(tokenOut), DeSpellRouter.TokenClass.Stable);
+
+        uint256 amount = 1_000e18;
+        _swap(amount, 0, address(0), 0);
+        assertEq(
+            tokenIn.balanceOf(FEE_RECIPIENT),
+            0.1e18,
+            "0.01 percent of 1,000e18"
+        );
+        _assertRouterEmpty();
+    }
+
+    function test_aCallerMayAskToPayMoreAndNeverLess() public {
+        _classify(address(tokenIn), DeSpellRouter.TokenClass.Stable);
+        _classify(address(tokenOut), DeSpellRouter.TokenClass.Stable);
+
+        assertEq(
+            router.effectiveSwapRatePpb(1, address(tokenIn), address(tokenOut)),
+            router.STABLE_FEE_PPB(),
+            "1 ppb clamps up to the class rate"
+        );
+        assertEq(
+            router.effectiveSwapRatePpb(5_000_000, address(tokenIn), address(tokenOut)),
+            5_000_000,
+            "above the class rate passes through"
+        );
+        // Read the ceiling before the expectation: an external call between the cheat code and
+        // the call under test consumes it.
+        uint32 tooHigh = uint32(router.MAX_FEE_PPB() + 1);
+        vm.expectRevert(
+            abi.encodeWithSelector(DeSpellRouter.FeeRateTooHigh.selector, tooHigh)
+        );
+        router.effectiveSwapRatePpb(tooHigh, address(tokenIn), address(tokenOut));
+    }
+
+    function test_theBridgeRateIgnoresTheClassTable() public {
+        // The bridge floor is flat, so classifying either token changes nothing.
+        assertEq(router.effectiveBridgeRatePpb(0), router.BRIDGE_FEE_PPB(), "flat floor");
+        _classify(address(tokenIn), DeSpellRouter.TokenClass.Other);
+        assertEq(
+            router.effectiveBridgeRatePpb(0),
+            router.BRIDGE_FEE_PPB(),
+            "still flat with an other token"
+        );
+        assertEq(router.effectiveBridgeRatePpb(9_000_000), 9_000_000, "and a higher ask passes");
+    }
+
+    function test_theFeeCapBindsAndZeroMeansUncapped() public {
+        uint256 amount = 1_000e18;
+        uint256 uncapped = router.quoteSwapFee(amount, 0, address(tokenIn), address(tokenOut));
+        assertEq(uncapped, 1.5e18, "0.15 percent, uncapped");
+
+        vm.prank(OWNER);
+        router.setFeeCap(address(tokenIn), 0.4e18);
+        assertEq(
+            router.quoteSwapFee(amount, 0, address(tokenIn), address(tokenOut)),
+            0.4e18,
+            "the quote is capped too"
+        );
+
+        _swap(amount, 0, address(0), 0);
+        assertEq(tokenIn.balanceOf(FEE_RECIPIENT), 0.4e18, "the cap is what was taken");
+        _assertRouterEmpty();
+
+        // 0 is not a cap of zero, it is no cap at all.
+        vm.prank(OWNER);
+        router.setFeeCap(address(tokenIn), 0);
+        assertEq(
+            router.quoteSwapFee(amount, 0, address(tokenIn), address(tokenOut)),
+            uncapped,
+            "back to uncapped"
+        );
+    }
+
+    function test_theCapIsBelowTheRateOnlyWhenItBinds() public {
+        vm.prank(OWNER);
+        router.setFeeCap(address(tokenIn), 1_000e18);
+        // A cap far above the fee changes nothing at all.
+        assertEq(
+            router.quoteSwapFee(1_000e18, 0, address(tokenIn), address(tokenOut)),
+            1.5e18,
+            "a cap above the fee is not a cap"
+        );
+    }
+
+    function test_theReferrerShareComesOutOfTheCappedFee() public {
+        uint256 amount = 1_000e18;
+        uint32 share = router.MAX_REFERRER_PPB();
+        vm.prank(OWNER);
+        router.setFeeCap(address(tokenIn), 0.4e18);
+
+        _swap(amount, 0, REFERRER, share);
+
+        uint256 referrerCut = tokenIn.balanceOf(REFERRER);
+        uint256 ourCut = tokenIn.balanceOf(FEE_RECIPIENT);
+        assertEq(referrerCut, 0.2e18, "half of the capped fee");
+        assertEq(referrerCut + ourCut, 0.4e18, "the two parts are the capped fee, not the raw one");
+        _assertRouterEmpty();
+    }
+
+    function test_theCapAlsoBindsOnTheBridgePath() public {
+        vm.prank(OWNER);
+        router.setFeeCap(address(tokenIn), 0.05e18);
+        assertEq(
+            router.quoteBridgeFee(1_000e18, 0, address(tokenIn)),
+            0.05e18,
+            "0.01 percent of 1,000e18 is 0.1e18, and the cap is lower"
+        );
+    }
+
+    function test_theClassTableAndTheCapsDoNotWaitAfterBootstrap() public {
+        vm.prank(OWNER);
+        router.finishBootstrap();
+
+        // Both directions, immediately. Only pins and input caps wait.
+        vm.prank(OWNER);
+        router.setTokenClass(address(tokenIn), DeSpellRouter.TokenClass.Stable);
+        assertEq(uint8(router.tokenClass(address(tokenIn))), uint8(DeSpellRouter.TokenClass.Stable));
+
+        vm.prank(OWNER);
+        router.setTokenClass(address(tokenIn), DeSpellRouter.TokenClass.Other);
+        assertEq(uint8(router.tokenClass(address(tokenIn))), uint8(DeSpellRouter.TokenClass.Other));
+
+        vm.prank(OWNER);
+        router.setFeeCap(address(tokenIn), 1);
+        assertEq(router.feeCapByToken(address(tokenIn)), 1);
+
+        vm.prank(OWNER);
+        router.setFeeCap(address(tokenIn), 0);
+        assertEq(router.feeCapByToken(address(tokenIn)), 0);
+    }
+
+    function test_onlyTheOwnerMovesTheTableOrTheCaps() public {
+        vm.prank(USER);
+        vm.expectRevert(DeSpellRouter.NotOwner.selector);
+        router.setTokenClass(address(tokenIn), DeSpellRouter.TokenClass.Stable);
+
+        vm.prank(USER);
+        vm.expectRevert(DeSpellRouter.NotOwner.selector);
+        router.setFeeCap(address(tokenIn), 1);
+    }
+
+    function testFuzz_theFeeIsNeverBelowTheMinimumAndNeverAboveTheCap(
+        uint96 amountSeed,
+        uint8 classSeed,
+        uint96 capSeed
+    ) public {
+        uint256 amount = bound(uint256(amountSeed), 1, 1e24);
+        DeSpellRouter.TokenClass tokenClass = DeSpellRouter.TokenClass(bound(classSeed, 0, 2));
+        uint256 cap = bound(uint256(capSeed), 0, 1e21);
+        _classify(address(tokenIn), tokenClass);
+        _classify(address(tokenOut), tokenClass);
+        vm.prank(OWNER);
+        router.setFeeCap(address(tokenIn), cap);
+
+        uint256 fee = router.quoteSwapFee(amount, 0, address(tokenIn), address(tokenOut));
+        uint256 uncapped = _ceilFee(amount, router.classRatePpb(address(tokenIn), address(tokenOut)));
+        if (cap != 0 && uncapped > cap) {
+            assertEq(fee, cap, "the cap binds");
+        } else {
+            assertEq(fee, uncapped, "the class rate, rounded up");
+            assertGe(fee * PPB, amount * router.MIN_FEE_PPB(), "never below the minimum rate");
+        }
+        assertLe(fee, amount, "the fee never exceeds the amount");
     }
 }

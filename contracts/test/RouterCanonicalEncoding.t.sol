@@ -44,7 +44,7 @@ abstract contract CanonicalEncodingBase is StdAssertions, StdUtils {
     DeSpellRouter internal router;
     MockERC20 internal tokenIn;
     MockERC20 internal tokenOut;
-    /// @dev `router.SWAP_FLOOR_PPB()` read once. Reading it inside a test body would be an
+    /// @dev `router.OTHER_FEE_PPB()` read once. Reading it inside a test body would be an
     ///      external call, and an external call between `vm.prank`/`vm.expectRevert` and the
     ///      call under test consumes the cheat code.
     uint256 internal floorPpb;
@@ -131,7 +131,7 @@ contract RouterDlnLayoutForgeryTest is CanonicalEncodingBase {
 
     function setUp() public {
         router = new DeSpellRouter(OWNER, FEE_RECIPIENT, GUARDIAN);
-        floorPpb = router.SWAP_FLOOR_PPB();
+        floorPpb = router.OTHER_FEE_PPB();
         tokenIn = new MockERC20();
         tokenOut = new MockERC20();
         orderBridge = new MockOrderBridge();
@@ -465,7 +465,7 @@ contract RouterStargateRefundTest is CanonicalEncodingBase {
 
     function setUp() public {
         router = new DeSpellRouter(OWNER, FEE_RECIPIENT, GUARDIAN);
-        floorPpb = router.SWAP_FLOOR_PPB();
+        floorPpb = router.OTHER_FEE_PPB();
         tokenIn = new MockERC20();
         tokenOut = new MockERC20();
         pool = new MockPayableTokenBridge(address(tokenIn));
