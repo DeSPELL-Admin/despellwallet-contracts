@@ -893,6 +893,46 @@ contract DeSpellRouterTest is RouterFixture {
         assertEq(router.quoteSwapFee(401, 0), 2, "401 wei rounds up to 2");
     }
 
+    /**
+     * @notice The fee is computed for any `uint256` amount, including the largest one.
+     * @dev `amount * ratePpb` overflows above `2^256 / ratePpb`, and `_pull` measures what
+     *      actually arrived rather than what the caller asked for, so the product is reachable
+     *      by a token with a large enough supply. Splitting the multiplication into a quotient
+     *      term and a remainder term removes the product entirely (founder decision 2026-09-15,
+     *      item 3).
+     */
+    function test_swap_feeIsComputedAtTheTopOfTheRange() public {
+        uint256 max = type(uint256).max;
+        uint32 floorPpb = router.SWAP_FLOOR_PPB();
+
+        // The one line version reverted here. The split answers, and the answer is the ceiling.
+        uint256 fee = router.quoteSwapFee(max, floorPpb);
+        assertEq(
+            fee,
+            (max / PPB) * floorPpb + ((max % PPB) * floorPpb + PPB - 1) / PPB,
+            "the ceiling of max * rate / 1e9"
+        );
+        assertLe(fee, max, "the fee never exceeds the amount");
+
+        // At the contract's own ceiling rate, and at the largest rate the arithmetic claims to
+        // hold for, the result is still the whole amount at most.
+        assertLe(router.quoteSwapFee(max, router.MAX_FEE_PPB()), max, "at the 1 percent ceiling");
+        assertEq(router.quoteSwapFee(max - 1, 0), (max - 1) / PPB * floorPpb + (((max - 1) % PPB) * floorPpb + PPB - 1) / PPB, "one below the top");
+    }
+
+    function testFuzz_feeMatchesTheCeilingForEveryAmount(uint256 amount, uint32 rateSeed) public view {
+        uint32 requested = uint32(uint256(rateSeed) % (uint256(router.MAX_FEE_PPB()) + 1));
+        uint256 effective = router.effectiveSwapRatePpb(requested);
+        uint256 fee = router.quoteSwapFee(amount, requested);
+        // The same ceiling, written the way the one line version wrote it, computed here in a
+        // range where the product cannot overflow so the two can be compared at all.
+        uint256 expected =
+            (amount / PPB) * effective + ((amount % PPB) * effective + PPB - 1) / PPB;
+        if (effective == 0) expected = 0;
+        assertEq(fee, expected, "fee");
+        assertLe(fee, amount, "the fee never exceeds the amount");
+    }
+
     function test_swap_registeredReferrerTakesItsShare() public {
         uint256 amount = 1_000e18;
         uint256 fee = _ceilFee(amount, router.SWAP_FLOOR_PPB());

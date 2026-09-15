@@ -2094,12 +2094,24 @@ contract DeSpellRouter {
 
     // -- Arithmetic and balances ---------------------------------------------
 
-    /// @dev Rounds up, so a dust sized trade still pays something rather than nothing.
-    ///      `ratePpb` is at most `MAX_FEE_PPB`, far below the denominator, so the result is
-    ///      always at most `amount`.
+    /**
+     * @dev Rounds up, so a dust sized trade still pays something rather than nothing.
+     *      `ratePpb` is at most `MAX_FEE_PPB`, far below the denominator, so the result is
+     *      always at most `amount`.
+     *
+     *      Written as a split rather than as `amount * ratePpb` because the product overflows
+     *      for a large enough `amount`, and `_pull` measures what actually arrived rather than
+     *      what the caller asked for: a token that mints on transfer, or simply one with a
+     *      supply above `2^256 / 1e9`, could deliver an amount whose product reverts. The
+     *      reverted transaction is not a loss, but it is a route that fails for a reason the
+     *      caller cannot read, and the split has no such number in it. The quotient term is
+     *      exact, the remainder term is at most `(1e9 - 1) * 1e9` before its own division, and
+     *      the two together are the same ceiling the one line version computed.
+     */
     function _feeOf(uint256 amount, uint256 ratePpb) private pure returns (uint256) {
         if (ratePpb == 0) return 0;
-        return (amount * ratePpb + PPB_DENOMINATOR - 1) / PPB_DENOMINATOR;
+        return (amount / PPB_DENOMINATOR) * ratePpb
+            + ((amount % PPB_DENOMINATOR) * ratePpb + PPB_DENOMINATOR - 1) / PPB_DENOMINATOR;
     }
 
     function _selfBalance(address token) private view returns (uint256) {
