@@ -69,6 +69,9 @@ abstract contract CanonicalEncodingBase is StdAssertions, StdUtils {
         return DeSpellRouter.Pull({token: token, amount: amount});
     }
 
+    uint8 internal constant LAYOUT_LENGTH_WORD = 0xff;
+    uint8 internal constant LAYOUT_RECIPIENT_FLAG = 0x80;
+
     function _word(uint8 word, uint256 value)
         internal
         pure
@@ -114,6 +117,7 @@ contract RouterDlnLayoutForgeryTest is CanonicalEncodingBase {
     /// @dev Word 29 starts at byte 29 * 32 = 928. Offsets inside `OrderCreation` are relative
     ///      to the tuple's own start, byte 0xC0 = 192, so 928 - 192 = 736 = 0x2E0.
     uint256 internal constant FORGED_TUPLE_RELATIVE_OFFSET = 0x2E0;
+    uint256 internal constant ORDER_CANONICAL_CALLDATA_LENGTH = 4 + (29 * 32);
 
     function setUp() public {
         router = new DeSpellRouter(OWNER, FEE_RECIPIENT, GUARDIAN);
@@ -164,7 +168,7 @@ contract RouterDlnLayoutForgeryTest is CanonicalEncodingBase {
         pure
         returns (DeSpellRouter.LayoutWord[] memory layout)
     {
-        layout = new DeSpellRouter.LayoutWord[](21);
+        layout = new DeSpellRouter.LayoutWord[](24);
         layout[0] = _word(0, 192);
         layout[1] = _word(2, 832);
         layout[2] = _word(3, 0);
@@ -186,6 +190,9 @@ contract RouterDlnLayoutForgeryTest is CanonicalEncodingBase {
         layout[18] = _word(26, 0);
         layout[19] = _word(27, 0);
         layout[20] = _word(28, 0);
+        layout[21] = _word(LAYOUT_RECIPIENT_FLAG | 20, 0);
+        layout[22] = _word(LAYOUT_RECIPIENT_FLAG | 22, 0);
+        layout[23] = _word(LAYOUT_LENGTH_WORD, ORDER_CANONICAL_CALLDATA_LENGTH);
     }
 
     /// @dev The ten word list this repository shipped before the fix. Kept so the tests can
@@ -306,7 +313,7 @@ contract RouterDlnLayoutForgeryTest is CanonicalEncodingBase {
             _spec(
                 DESTINATION_CHAIN_ID,
                 address(orderBridge),
-                address(0),
+                RECIPIENT,
                 ORDER_FIXED_NATIVE_FEE,
                 _productionLayout()
             )
@@ -403,7 +410,7 @@ contract RouterDlnLayoutForgeryTest is CanonicalEncodingBase {
             _spec(
                 DESTINATION_CHAIN_ID,
                 address(orderBridge),
-                address(0),
+                RECIPIENT,
                 ORDER_FIXED_NATIVE_FEE,
                 _incompleteLayout()
             )
@@ -413,7 +420,7 @@ contract RouterDlnLayoutForgeryTest is CanonicalEncodingBase {
 
     /// @dev The twenty one word list is comfortably under the ceiling the `L6` fix raised.
     function test_theProductionListFitsTheContractCeiling() public view {
-        assertEq(_productionLayout().length, 21, "the complete deBridge assertion is 21 words");
+        assertEq(_productionLayout().length, 24, "the complete deBridge assertion is 24 words");
         uint256 ceiling = router.MAX_LAYOUT_WORDS();
         assertLe(
             _productionLayout().length,
@@ -443,6 +450,7 @@ contract RouterStargateRefundTest is CanonicalEncodingBase {
     /// @dev The pool keeps 10% of what it is sent and refunds the rest, standing in for a
     ///      quote that over-estimated the messaging fee.
     uint256 internal constant REFUND_BPS = 9_000;
+    uint256 internal constant POOL_CANONICAL_CALLDATA_LENGTH = 4 + (14 * 32);
 
     function setUp() public {
         router = new DeSpellRouter(OWNER, FEE_RECIPIENT, GUARDIAN);
@@ -492,7 +500,7 @@ contract RouterStargateRefundTest is CanonicalEncodingBase {
         view
         returns (DeSpellRouter.LayoutWord[] memory layout)
     {
-        layout = new DeSpellRouter.LayoutWord[](9);
+        layout = new DeSpellRouter.LayoutWord[](10);
         layout[0] = _word(0, 128);
         layout[1] = _word(2, 0);
         layout[2] = _word(3, uint256(uint160(address(router))));
@@ -502,6 +510,7 @@ contract RouterStargateRefundTest is CanonicalEncodingBase {
         layout[6] = _word(11, 0);
         layout[7] = _word(12, 0);
         layout[8] = _word(13, 0);
+        layout[9] = _word(LAYOUT_LENGTH_WORD, POOL_CANONICAL_CALLDATA_LENGTH);
     }
 
     function _sendTokenData(uint256 amount, address refundAddress)

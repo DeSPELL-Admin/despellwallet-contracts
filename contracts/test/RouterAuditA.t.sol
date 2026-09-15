@@ -224,29 +224,25 @@ contract RouterAuditGatesTest is RouterFixture {
     // -- Gate N25: self recipient on the bridge path --------------------------
 
     /**
-     * @notice `N25` OPEN. `bridge` accepts a far-side recipient that is the router itself,
-     *         which `swap` refuses by name.
+     * @notice `N25` closed. `bridge` refuses a far-side recipient that is the router itself, by
+     *         the same name `swap` has always used.
      * @dev The router has the same address on every chain (`FD5`, CREATE2 through the Arachnid
-     *      proxy), so a CCTP burn addressed to `address(this)` mints the whole amount to the
-     *      router on the destination chain. Nothing there can send it to the user: the owner
+     *      proxy), so a CCTP burn addressed to `address(this)` minted the whole amount to the
+     *      router on the destination chain. Nothing there could send it to the user: the owner
      *      has no function that moves a balance, and the first line of the next route's
-     *      `_sweep` hands the balance to whoever routed next
-     *      (`contracts/DeSpellRouter.sol:1454-1461`). The second half of this test is that
-     *      hand-off, run for real.
-     *
-     *      The fix is one line in `_checkBridgeArguments`
-     *      (`contracts/DeSpellRouter.sol:1329-1336`), the same line `_route` already carries at
-     *      `:1049`. Once it lands this test becomes
-     *      `vm.expectRevert(DeSpellRouter.SelfRecipientForbidden.selector)` around the
-     *      `router.bridge` call, and the two assertions below are deleted.
+     *      `_sweep` hands the balance to whoever routed next. The audit's demonstration ran
+     *      that hand-off for real; the line in `_checkBridgeArguments` now stops it before the
+     *      pull, so there is no balance to hand off.
      */
-    function test_HOLE_N25_bridgeAcceptsTheRouterAsTheFarSideRecipient() public {
+    function test_gate_N25_bridgeRefusesTheRouterAsTheFarSideRecipient() public {
         uint256 amountIn = 1_000e18;
         uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 feeBefore = tokenIn.balanceOf(FEE_RECIPIENT);
 
         vm.startPrank(USER);
         tokenIn.approve(address(router), amountIn);
-        uint256 bridged = router.bridge(
+        vm.expectRevert(abi.encodeWithSelector(DeSpellRouter.SelfRecipientForbidden.selector));
+        router.bridge(
             _pull(address(tokenIn), amountIn),
             _approveAndBurnTo(routed, DESTINATION_DOMAIN, address(router)),
             _fee(0, address(0), 0),
@@ -254,12 +250,8 @@ contract RouterAuditGatesTest is RouterFixture {
         );
         vm.stopPrank();
 
-        assertEq(bridged, routed, "the route ran to completion");
-        assertEq(
-            messenger.lastMintRecipient(),
-            bytes32(uint256(uint160(address(router)))),
-            "the far chain will mint to the router's own address"
-        );
+        assertEq(messenger.calls(), 0, "the messenger was never called");
+        assertEq(tokenIn.balanceOf(FEE_RECIPIENT), feeBefore, "the caller paid a fee for nothing");
     }
 
     /// @notice The same address on the same contract, one door over, is refused by name. This
@@ -284,12 +276,12 @@ contract RouterAuditGatesTest is RouterFixture {
     }
 
     /**
-     * @notice The other half of `N25`: `bridgeTarget == address(this)` is already refused, but
-     *         by construction rather than by a line that says so.
-     * @dev `setPin` will not write a pin whose target is the router (`:902`), so
-     *      `_checkBridgeArguments` finds no pin and reverts `TargetNotPinned` before `_pull`.
-     *      That is the right outcome; the reason it is worth a test is that it depends on two
-     *      separate rules agreeing, and an audit should know which line is load bearing.
+     * @notice The other half of `N25`: `bridgeTarget == address(this)` is refused by a line that
+     *         says so, rather than only as the side effect of two other rules agreeing.
+     * @dev `setPin` will not write a pin whose target is the router, so before 2026-09-15 this
+     *      route ended at `TargetNotPinned`: the right outcome for the wrong reason. `bridge`
+     *      now names it `SelfCallForbidden` at the index of the call, in the same block that
+     *      compares the last target with the announcement and still before `_pull`.
      */
     function test_control_N25_bridgeTargetCannotBeTheRouterItself() public {
         vm.prank(OWNER);
@@ -316,11 +308,7 @@ contract RouterAuditGatesTest is RouterFixture {
 
         vm.startPrank(USER);
         tokenIn.approve(address(router), amountIn);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                DeSpellRouter.TargetNotPinned.selector, address(router), BURN_SELECTOR
-            )
-        );
+        vm.expectRevert(abi.encodeWithSelector(DeSpellRouter.SelfCallForbidden.selector, uint256(0)));
         router.bridge(
             _pull(address(tokenIn), amountIn),
             calls,
@@ -333,51 +321,48 @@ contract RouterAuditGatesTest is RouterFixture {
     // -- New finding: `bridge` never asks whether the last call is a bridge ---
 
     /**
-     * @notice `bridge` accepts a route whose last call is an ordinary swap pin, so a route
-     *         that bridges nothing still charges the bridge fee, still writes a `Bridged` log
-     *         with an operator-chosen destination number, and leaves the swap's output
-     *         stranded in the router for the next caller to sweep.
-     * @dev `_checkBridgeArguments` (`contracts/DeSpellRouter.sol:1319-1325`) requires only
-     *      `pin.allowed`. A pin with no argument word satisfies it by announcing
-     *      `recipient == address(0)`, and `_execute` only enforces the converse rule (a bridge
-     *      pin may not sit anywhere but last). So the two rules together say "a bridge pin is
-     *      last if it is present" and never "a bridge pin is present".
+     * @notice `bridge` refuses a route whose last call is an ordinary swap pin, so a route that
+     *         bridges nothing can no longer charge the bridge fee, write a `Bridged` log with
+     *         an operator-chosen destination number, and leave the swap's output stranded in
+     *         the router for the next caller to sweep.
+     * @dev `_checkBridgeArguments` used to require only `pin.allowed`. A pin with no argument
+     *      word satisfied that by announcing `recipient == address(0)`, and `_execute` only
+     *      enforced the converse rule (a bridge pin may not sit anywhere but last). So the two
+     *      rules together said "a bridge pin is last if it is present" and never "a bridge pin
+     *      is present".
      *
      *      `bridge` has no `OutSpec`, so it has no `minAmount`, no output token and no
      *      `SelfRecipientForbidden`. Its sweep is `_sweep(pull.token, pull.token, msg.sender)`,
      *      which names the input twice; a token that is neither the input nor native is not in
-     *      it. That is why the output of a swap run through this door does not come out.
+     *      it. That is why the output of a swap run through this door did not come out.
      *
-     *      The fix is the mirror of the `N8` line: `_checkBridgeArguments` should revert unless
-     *      `pin.recipientWord != NO_ARGUMENT_WORD || pin.domainWord != NO_ARGUMENT_WORD`. This
-     *      test then becomes a `vm.expectRevert`.
+     *      `BridgePinRequired` is the mirror of the `N8` line and closes both halves at once:
+     *      no fee is taken, and the second caller below finds nothing to sweep.
      */
-    function test_HOLE_bridgeRunsARouteThatBridgesNothing() public {
+    function test_gate_bridgeRefusesARouteThatBridgesNothing() public {
         uint256 amountIn = 1_000e18;
-        uint256 fee = _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
-        uint256 routed = amountIn - fee;
         uint256 madeUpDomain = 999_999;
+        uint256 feeBefore = tokenIn.balanceOf(FEE_RECIPIENT);
+        // Built before `vm.expectRevert`, because the cheat code applies to the next external
+        // call and `_approveAndSwap` reads the floor off the router to size the swap.
+        DeSpellRouter.Call[] memory calls =
+            _approveAndSwap(amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB()));
+        DeSpellRouter.BridgeSpec memory spec = _bridgeSpec(madeUpDomain, address(dex), address(0));
 
         vm.startPrank(USER);
         tokenIn.approve(address(router), amountIn);
-        uint256 bridged = router.bridge(
-            _pull(address(tokenIn), amountIn),
-            _approveAndSwap(routed),
-            _fee(0, address(0), 0),
-            _bridgeSpec(madeUpDomain, address(dex), address(0))
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgePinRequired.selector, address(dex), MockRouterDex.swap.selector
+            )
         );
+        router.bridge(_pull(address(tokenIn), amountIn), calls, _fee(0, address(0), 0), spec);
         vm.stopPrank();
 
-        assertEq(bridged, routed, "`amountBridged` counted a swap as a bridge");
-        assertEq(messenger.calls(), 0, "nothing left this chain");
-        assertEq(tokenIn.balanceOf(FEE_RECIPIENT), fee, "the caller paid the bridge fee anyway");
-        assertEq(
-            tokenOut.balanceOf(address(router)),
-            routed,
-            "the swap output is stranded in the router"
-        );
+        assertEq(tokenIn.balanceOf(FEE_RECIPIENT), feeBefore, "the caller paid a fee for nothing");
+        assertEq(tokenOut.balanceOf(address(router)), 0, "no output was stranded in the router");
 
-        // And the stranding is a transfer to whoever routes next, not a freeze.
+        // And with nothing stranded, the next caller takes away only its own output.
         uint256 second = 10e18;
         uint256 secondRouted = second - _ceilFee(second, router.SWAP_FLOOR_PPB());
         DeSpellRouter.OutSpec memory out = DeSpellRouter.OutSpec({
@@ -393,26 +378,25 @@ contract RouterAuditGatesTest is RouterFixture {
         router.swap(_pull(address(tokenIn), second), _approveAndSwap(secondRouted), _fee(0, address(0), 0), out);
         vm.stopPrank();
 
-        assertEq(
-            tokenOut.balanceOf(USER2),
-            routed + secondRouted,
-            "the next caller swept the first caller's stranded output"
-        );
-        assertEq(tokenOut.balanceOf(address(router)), 0, "the router is empty again");
+        assertEq(tokenOut.balanceOf(USER2), secondRouted, "the next caller took only its own output");
+        assertEq(tokenOut.balanceOf(address(router)), 0, "the router is empty");
     }
 
     /**
-     * @notice The same door, used with a last call that moves nothing at all: the caller pays
-     *         the fee and `Bridged` reports a bridge of zero.
+     * @notice The same door, used with a last call that moves nothing at all, is refused before
+     *         the fee is taken.
      * @dev `approve` is checked by its spender, so the *target* of an approve is only required
      *      to have code. `_checkBridgeArguments` looks the pin up by `(target, selector)`
      *      instead, which for `approve` is the approve pin of whatever address the target
      *      happens to be. The vault is pinned as an approve spender and also implements
-     *      `approve`, so the two lookups both succeed on different pins and the route runs.
+     *      `approve`, so the two lookups both succeeded on different pins and the route ran,
+     *      charging the fee for a `Bridged` log that reported a bridge of zero. An approve pin
+     *      declares no argument word, so `BridgePinRequired` closes this shape as well.
      */
-    function test_HOLE_bridgeChargesTheFeeForARouteThatMovesNothing() public {
+    function test_gate_bridgeRefusesARouteThatMovesNothing() public {
         uint256 amountIn = 1_000e18;
-        uint256 fee = _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
+        uint256 feeBefore = tokenIn.balanceOf(FEE_RECIPIENT);
+        uint256 userBefore = tokenIn.balanceOf(USER);
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
         calls[0] = DeSpellRouter.Call({
@@ -423,7 +407,12 @@ contract RouterAuditGatesTest is RouterFixture {
 
         vm.startPrank(USER);
         tokenIn.approve(address(router), amountIn);
-        uint256 bridged = router.bridge(
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgePinRequired.selector, address(vault), APPROVE_SELECTOR
+            )
+        );
+        router.bridge(
             _pull(address(tokenIn), amountIn),
             calls,
             _fee(0, address(0), 0),
@@ -431,9 +420,8 @@ contract RouterAuditGatesTest is RouterFixture {
         );
         vm.stopPrank();
 
-        assertEq(bridged, 0, "nothing was bridged");
-        assertEq(tokenIn.balanceOf(FEE_RECIPIENT), fee, "the fee was taken for a route that did nothing");
-        assertEq(tokenIn.balanceOf(USER), 1e30 - fee, "the caller is down exactly the fee");
+        assertEq(tokenIn.balanceOf(FEE_RECIPIENT), feeBefore, "a fee was taken for a route that did nothing");
+        assertEq(tokenIn.balanceOf(USER), userBefore, "the caller lost part of the input");
     }
 
     // -- Runtime opcode sweep -------------------------------------------------
@@ -752,29 +740,32 @@ contract RouterAuditEdgeCaseTest is RouterFixture {
 
     /**
      * @notice A token that answers `transfer` or `transferFrom` with a 32 byte word that is
-     *         neither 0 nor 1 makes the route revert with **no revert data at all**, not with
-     *         `TransferFromFailed`.
-     * @dev `_transferSucceeded` ends in `abi.decode(data, (bool))`
-     *      (`contracts/DeSpellRouter.sol:1516-1521`). Solidity 0.8's ABI decoder validates a
-     *      `bool` with a bare `revert(0, 0)`, so the named error the three lines above it were
-     *      written to produce never gets the chance. The trace below is the whole of it:
+     *         neither 0 nor 1 is refused **by name**, with `TransferFromFailed`.
+     * @dev This was `L3` of the 2026-09-15 Solidity audit, and the demonstration used to assert
+     *      the opposite. `_transferSucceeded` ended in `abi.decode(data, (bool))`, and Solidity
+     *      0.8's ABI decoder validates a `bool` with a bare `revert(0, 0)`, so the named error
+     *      the three lines above it were written to produce never got the chance:
      *
      *          AuditDirtyBoolToken::transferFrom(...) -> 2
      *          DeSpellRouter::swap -> [Revert] EvmError: Revert        (zero bytes of data)
      *
-     *      The outcome is still a revert, so no value is at risk. What is lost is every way to
-     *      tell this apart from an out of gas, from a pinned target's own bare `revert()`, and
-     *      from a wallet simulation that failed for an unrelated reason. The fix is three lines
-     *      in `_transferSucceeded`: read the word without the decoder and treat anything but 1
-     *      as false, which turns this case into `TransferFromFailed(token, from, amount)`.
+     *      No value was ever at risk, because the route reverted either way. What was lost was
+     *      every way to tell this apart from an out of gas, from a pinned target's own bare
+     *      `revert()`, and from a wallet simulation that failed for an unrelated reason.
+     *      `_transferSucceeded` now reads the word without the decoder and treats anything but 1
+     *      as false, so this case and the clean `false` below produce the same named error.
      */
-    function test_tokenReturningANonBooleanWordRevertsWithNoDataAtAll() public {
+    function test_tokenReturningANonBooleanWordIsRefusedByName() public {
         dirtyToken.mint(USER, 1e30);
         uint256 amountIn = 1_000e18;
 
         vm.startPrank(USER);
         dirtyToken.approve(address(router), amountIn);
-        vm.expectRevert(bytes(""));
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.TransferFromFailed.selector, address(dirtyToken), USER, amountIn
+            )
+        );
         router.swap(
             _pull(address(dirtyToken), amountIn),
             _approveAndSwap(amountIn),
@@ -1325,10 +1316,10 @@ abstract contract CanonicalBase is RouterFixture {
     }
 
     /// @dev Exactly `routerLayoutForShape(DLN_CREATE_SALTED_ORDER_SHAPE)`: ten head offsets at
-    ///      both levels, the two reviewed constants, and the nine tail lengths that place them.
-    ///      Word 20, the receiver's data word, is absent and cannot be present.
+    ///      both levels, the two reviewed constants, the nine tail lengths that place them, the
+    ///      two recipient-flagged words, and the calldata length.
     function _productionLayout() internal pure returns (DeSpellRouter.LayoutWord[] memory layout) {
-        layout = new DeSpellRouter.LayoutWord[](21);
+        layout = new DeSpellRouter.LayoutWord[](24);
         layout[0] = _layoutWord(0, 192);
         layout[1] = _layoutWord(2, 832);
         layout[2] = _layoutWord(3, 0);
@@ -1350,9 +1341,23 @@ abstract contract CanonicalBase is RouterFixture {
         layout[18] = _layoutWord(26, 0);
         layout[19] = _layoutWord(27, 0);
         layout[20] = _layoutWord(28, 0);
+        // `Q20` option 2, 2026-09-15: the two words that carry a far-side address are bound to
+        // `BridgeSpec.recipient` rather than to a literal, and the call's whole length is bound
+        // so nothing can ride behind the canonical encoding.
+        layout[21] = _layoutWord(LAYOUT_RECIPIENT_FLAG | 20, 0);
+        layout[22] = _layoutWord(LAYOUT_RECIPIENT_FLAG | 22, 0);
+        layout[23] = _layoutWord(LAYOUT_LENGTH_WORD, ORDER_CANONICAL_CALLDATA_LENGTH);
     }
 
     function _orderCalls(uint256 amount, address receiverDst)
+        internal
+        view
+        returns (DeSpellRouter.Call[] memory calls)
+    {
+        return _orderCalls(amount, receiverDst, receiverDst);
+    }
+
+    function _orderCalls(uint256 amount, address receiverDst, address authorityDst)
         internal
         view
         returns (DeSpellRouter.Call[] memory calls)
@@ -1377,7 +1382,7 @@ abstract contract CanonicalBase is RouterFixture {
                         takeChainId: DLN_CHAIN_ID,
                         receiverDst: abi.encodePacked(receiverDst),
                         givePatchAuthoritySrc: address(0),
-                        orderAuthorityAddressDst: abi.encodePacked(receiverDst),
+                        orderAuthorityAddressDst: abi.encodePacked(authorityDst),
                         allowedTakerDst: "",
                         externalCall: "",
                         allowedCancelBeneficiarySrc: ""
@@ -1414,12 +1419,14 @@ abstract contract CanonicalBase is RouterFixture {
  * @notice The deBridge shape, with the production assertion list, asking one question the
  *         `RouterCanonicalEncoding.t.sol` regression file does not: what does the contract
  *         guarantee about **who receives the money on the far chain**?
- * @dev Nothing. A DLN order carries `receiverDst` as `bytes`, so the word at its data position
- *      holds a left aligned `bytes20` while `_checkBridgeArguments` compares
- *      `_argumentWord(...)` with the right aligned `uint256(uint160(recipient))`
- *      (`contracts/DeSpellRouter.sol:1333-1336`). The two can never be equal, so the pin has to
- *      set `recipientWord = NO_ARGUMENT_WORD`, and that turns on the branch which only demands
- *      `BridgeSpec.recipient == address(0)`.
+ * @dev Since 2026-09-15 it guarantees the same thing it guarantees for CCTP. A DLN order carries
+ *      `receiverDst` and `orderAuthorityAddressDst` as `bytes`, so the words at their data
+ *      positions hold left aligned `bytes20` while `_checkBridgeArguments` compares
+ *      `_argumentWord(...)` with the right aligned `uint256(uint160(recipient))`. The two can
+ *      never be equal, which is why the pin still sets `recipientWord = NO_ARGUMENT_WORD`. What
+ *      changed is that the assertion list can now say "this word carries the announced
+ *      recipient, left aligned": `LAYOUT_RECIPIENT_FLAG | 20` and `| 22`. The pin fixes which
+ *      words, the route supplies the address, and `Bridged.recipient` names a checked value.
  */
 contract RouterAuditOrderRecipientTest is CanonicalBase {
     function setUp() public {
@@ -1427,19 +1434,78 @@ contract RouterAuditOrderRecipientTest is CanonicalBase {
     }
 
     /**
-     * @notice A deBridge route addressed to an arbitrary far-side receiver is accepted, and the
-     *         `Bridged` log says `recipient = 0` rather than saying who got it.
-     * @dev Security claim 7 in the contract header (`contracts/DeSpellRouter.sol:139-146`) reads
-     *      "every route step that can send funds to another chain is a step whose recipient and
-     *      destination were compared with what `BridgeSpec` announced". For this bridge only the
-     *      destination was. The contract is honest one level down, at
-     *      `BridgeRecipientUnverifiable`, but the top level claim is the one an integrator reads.
+     * @notice A deBridge route addressed to an arbitrary far-side receiver is refused, and the
+     *         one addressed to the announced recipient logs that recipient by name.
+     * @dev Security claim 7 in the contract header reads "every route step that can send funds
+     *      to another chain is a step whose recipient and destination were compared with what
+     *      `BridgeSpec` announced". For this bridge only the destination was, and the contract
+     *      was honest about it one level down at `BridgeRecipientUnverifiable` while the top
+     *      level claim an integrator reads was not. `Q20` option 2 makes the claim true here.
      *
-     *      What binds the receiver today is off chain: `verifyRouterBridgeBytes` in
-     *      `lib/router/simulate.ts` re-reads the bytes before signing. That is a real control,
-     *      and it is not the immutable half.
+     *      Word 22 is the half that mattered most and that nothing compared at all: it is the
+     *      address `DlnDestination` checks in `sendEvmOrderCancel` and `patchOrderTake`, so
+     *      holding it is enough to lower the order's take amount to dust, fill it, and unlock
+     *      the whole give amount back on this chain.
      */
-    function test_HOLE_deBridgeFarSideReceiverIsBoundByNothingOnChain() public {
+    function test_gate_deBridgeFarSideReceiverIsBoundOnChain() public {
+        uint256 amountIn = 1_000e18;
+        uint256 routed = _routed(amountIn);
+        DeSpellRouter.Call[] memory calls = _orderCalls(routed, DLN_ATTACKER);
+        DeSpellRouter.BridgeSpec memory spec = _bridgeSpec(
+            DLN_CHAIN_ID, address(orderBridge), RECIPIENT, DLN_NATIVE_FEE, _productionLayout()
+        );
+
+        vm.prank(USER);
+        tokenIn.approve(address(router), amountIn);
+
+        vm.prank(USER);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgeLayoutWordMismatch.selector,
+                uint8(20),
+                uint256(uint160(RECIPIENT)) << 96,
+                uint256(uint160(DLN_ATTACKER)) << 96
+            )
+        );
+        router.bridge{value: DLN_NATIVE_FEE}(
+            _pull(address(tokenIn), amountIn), calls, _fee(0, address(0), 0), spec
+        );
+
+        assertEq(orderBridge.taken(), 0, "the order source was never called");
+    }
+
+    /// @notice The order authority is the second half of the same binding, and it was the word
+    ///         no layer looked at before `Q20` option 2 (2026-09-15 bridge audit `C-C1`).
+    function test_gate_deBridgeOrderAuthorityIsBoundOnChain() public {
+        uint256 amountIn = 1_000e18;
+        uint256 routed = _routed(amountIn);
+        DeSpellRouter.Call[] memory calls = _orderCalls(routed, RECIPIENT, DLN_ATTACKER);
+        DeSpellRouter.BridgeSpec memory spec = _bridgeSpec(
+            DLN_CHAIN_ID, address(orderBridge), RECIPIENT, DLN_NATIVE_FEE, _productionLayout()
+        );
+
+        vm.prank(USER);
+        tokenIn.approve(address(router), amountIn);
+
+        vm.prank(USER);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgeLayoutWordMismatch.selector,
+                uint8(22),
+                uint256(uint160(RECIPIENT)) << 96,
+                uint256(uint160(DLN_ATTACKER)) << 96
+            )
+        );
+        router.bridge{value: DLN_NATIVE_FEE}(
+            _pull(address(tokenIn), amountIn), calls, _fee(0, address(0), 0), spec
+        );
+
+        assertEq(orderBridge.taken(), 0, "the order source was never called");
+    }
+
+    /// @notice The control: the canonical order reaches the announced recipient and the log
+    ///         names it, where before it named nobody.
+    function test_control_deBridgeCanonicalOrderNamesItsRecipient() public {
         uint256 amountIn = 1_000e18;
         uint256 routed = _routed(amountIn);
 
@@ -1450,20 +1516,20 @@ contract RouterAuditOrderRecipientTest is CanonicalBase {
         vm.prank(USER);
         router.bridge{value: DLN_NATIVE_FEE}(
             _pull(address(tokenIn), amountIn),
-            _orderCalls(routed, DLN_ATTACKER),
+            _orderCalls(routed, RECIPIENT),
             _fee(0, address(0), 0),
             _bridgeSpec(
-                DLN_CHAIN_ID, address(orderBridge), address(0), DLN_NATIVE_FEE, _productionLayout()
+                DLN_CHAIN_ID, address(orderBridge), RECIPIENT, DLN_NATIVE_FEE, _productionLayout()
             )
         );
 
         assertEq(
             orderBridge.lastReceiverDst(),
-            abi.encodePacked(DLN_ATTACKER),
-            "the order went to an address the contract never compared with anything"
+            abi.encodePacked(RECIPIENT),
+            "the order went to the address the contract compared it with"
         );
         assertEq(orderBridge.taken(), routed, "the whole routed amount left");
-        assertEq(_loggedRecipient(), address(0), "`Bridged.recipient` names nobody");
+        assertEq(_loggedRecipient(), RECIPIENT, "`Bridged.recipient` names the checked address");
     }
 
     /// @notice The destination chain id, by contrast, is bound: word 10 is the pin's
@@ -1474,7 +1540,7 @@ contract RouterAuditOrderRecipientTest is CanonicalBase {
         uint256 amountIn = 1_000e18;
         DeSpellRouter.Call[] memory calls = _orderCalls(_routed(amountIn), RECIPIENT);
         DeSpellRouter.BridgeSpec memory spec = _bridgeSpec(
-            8_453, address(orderBridge), address(0), DLN_NATIVE_FEE, _productionLayout()
+            8_453, address(orderBridge), RECIPIENT, DLN_NATIVE_FEE, _productionLayout()
         );
 
         vm.prank(USER);

@@ -277,12 +277,16 @@ contract DeSpellRouter {
     /// @notice The most calldata words one bridge pin's canonical-encoding assertion may
     ///         name. An assertion states **every** head offset of a reviewed entry point, at
     ///         every nesting level, plus the tail lengths and reviewed constants behind them.
-    /// @dev 32 is the natural ceiling rather than a chosen budget: a word index is a `uint8`
-    ///      capped at `MAX_ARGUMENT_WORD` = 31 and the list is ascending without duplicates,
-    ///      so a longer list cannot exist. It was 16 until 2026-09-15, and 16 was too small
-    ///      for a sound assertion: deBridge's `createSaltedOrder` needs 10 head offsets, 9
-    ///      tail lengths and 2 reviewed constants, which is 21. A cap that cannot hold the
-    ///      complete assertion is a cap that keeps the incomplete one.
+    /// @dev 32 is a budget, not a natural ceiling. `MAX_ARGUMENT_WORD` = 31 binds
+    ///      `recipientWord` and `domainWord` only: a `LayoutWord.word` is a full `uint8`, this
+    ///      contract does not require the list to be ascending or free of duplicates (the hash
+    ///      fixes one array, so it does not have to), and `_argumentWord` can read word 255. The
+    ///      discipline that keeps one assertion to one encoding lives in
+    ///      `lib/router/pins.ts` (`normalizeRouterLayout`). So an assertion that has to name more
+    ///      than 32 words cannot be expressed here at all; deBridge's complete list is 24, which
+    ///      is the largest one this repository has. It was 16 until 2026-09-15, and 16 was too
+    ///      small for a sound assertion: a cap that cannot hold the complete assertion is a cap
+    ///      that keeps the incomplete one.
     ///
     ///      Cost at the new ceiling. The list is calldata the caller supplies, so 32 entries
     ///      cost about 3.4k gas to bring in, the `keccak256(abi.encode(layout))` over 66
@@ -291,6 +295,26 @@ contract DeSpellRouter {
     ///      that already costs several hundred thousand. `forge test --gas-report` on
     ///      `RouterCanonicalEncoding.t.sol` is where that number is re-measured.
     uint256 public constant MAX_LAYOUT_WORDS = 32;
+
+    /// @notice Layout entry word number that asserts the whole calldata length rather than one
+    ///         word: `last.data.length` must equal the entry's value.
+    /// @dev Trailing bytes behind a canonical encoding decode to the same arguments, so nothing
+    ///      above this line would ever have noticed them, and "byte for byte the reviewed call"
+    ///      was therefore not true of any bridge. A length entry makes it true, and 0xff is the
+    ///      right number to spend on it: word 255 starts at byte 8,164 of a call whose whole head
+    ///      is at most 32 words, so no assertion could ever have meant it as a word index.
+    uint8 public constant LAYOUT_LENGTH_WORD = 0xff;
+
+    /// @notice Flag on a layout entry's word number: the word `(word & 0x7f)` must hold the
+    ///         `BridgeSpec.recipient` this route announced, left aligned the way a 20 byte
+    ///         `bytes` tail is encoded.
+    /// @dev A bridge that carries its far-side addresses as `bytes` rather than `address` puts
+    ///      them left aligned, and it can carry more than one of them (deBridge's order names the
+    ///      receiver and the order authority separately, and both have to be the user). A single
+    ///      `recipientWord` can say neither thing, so the assertion list says both: the pin fixes
+    ///      **which** words carry the recipient, and the route supplies the address, which is why
+    ///      the entry's own value must be zero.
+    uint8 public constant LAYOUT_RECIPIENT_FLAG = 0x80;
 
     /// @notice Version string that goes into the CREATE2 salt. Part of the deployed code so
     ///         an address can be asked what it is. `scripts/build-router.mjs` reads this
@@ -594,6 +618,17 @@ contract DeSpellRouter {
     error BridgeLayoutLengthInvalid(uint256 length);
     error BridgeLayoutHashMismatch(bytes32 expected, bytes32 actual);
     error BridgeLayoutWordMismatch(uint8 word, uint256 expected, uint256 actual);
+    /// @notice The last call of a `bridge` route runs a pin that declares no argument word, so
+    ///         nothing in the route was ever compared with what `BridgeSpec` announced.
+    error BridgePinRequired(address target, bytes4 selector);
+    /// @notice A layout assertion named no calldata length, so trailing bytes behind the
+    ///         canonical encoding would have gone unnoticed.
+    error BridgeLayoutLengthNotAsserted(address target, bytes4 selector);
+    /// @notice The bridge call is longer or shorter than the reviewed encoding of its selector.
+    error BridgeCallDataLengthMismatch(uint256 expected, uint256 actual);
+    /// @notice A recipient-flagged layout entry carries a value of its own. The address comes
+    ///         from `BridgeSpec.recipient`, so the entry has nothing to say.
+    error BridgeLayoutRecipientEntryInvalid(uint8 word);
 
     // -- Construction --------------------------------------------------------
 
@@ -737,6 +772,10 @@ contract DeSpellRouter {
             if (lastTarget != destination.bridgeTarget) {
                 revert BridgeTargetMismatch(destination.bridgeTarget, lastTarget);
             }
+            // `_execute` refuses this too, but only after the pull and the fee have moved.
+            // Saying it here says it before any balance does, and says it by name rather than
+            // as the side effect of `setPin` refusing to pin this address.
+            if (lastTarget == address(this)) revert SelfCallForbidden(lastIndex);
             _checkBridgeArguments(lastIndex, calls[lastIndex], destination);
         }
 
@@ -1172,9 +1211,37 @@ contract DeSpellRouter {
                 }
             }
 
-            (bool ok, bytes memory returnData) = item.target.call{value: item.value}(item.data);
-            if (!ok) revert CallFailed(index, returnData);
+            _call(index, item.target, item.value, item.data);
         }
+    }
+
+    /**
+     * @dev One step of the route, with the return data copied into memory only when it failed.
+     *
+     *      `target.call(data)` in Solidity copies the whole return buffer even on success, and
+     *      memory expansion is quadratic, so a pinned target that returns half a megabyte turned
+     *      a 108k gas swap into a 3M gas one while still succeeding. Nothing reads that buffer on
+     *      the success path. The failure path still copies it, because `CallFailed` carries the
+     *      reason and a failed route reverts anyway, so the cost lands on a transaction that
+     *      keeps none of its effects.
+     */
+    function _call(uint256 index, address target, uint256 value, bytes calldata data) private {
+        bool ok;
+        assembly ("memory-safe") {
+            let input := mload(0x40)
+            calldatacopy(input, data.offset, data.length)
+            ok := call(gas(), target, value, input, data.length, 0, 0)
+        }
+        if (ok) return;
+        bytes memory reason;
+        assembly ("memory-safe") {
+            let size := returndatasize()
+            reason := mload(0x40)
+            mstore(reason, size)
+            returndatacopy(add(reason, 0x20), 0, size)
+            mstore(0x40, add(add(reason, 0x20), and(add(size, 0x1f), not(0x1f))))
+        }
+        revert CallFailed(index, reason);
     }
 
     /**
@@ -1295,15 +1362,38 @@ contract DeSpellRouter {
         Pin storage pin = pins[pinKey(last.target, selector)];
         if (!pin.allowed) revert TargetNotPinned(last.target, selector);
 
+        uint8 recipientWord = pin.recipientWord;
+        uint8 domainWord = pin.domainWord;
+        // The mirror of the rule `_execute` already holds. That rule says a bridge pin may only
+        // be the last call; this one says the last call has to be a bridge pin. Without it the
+        // two together only said "if there is a bridge pin it is last", and a route whose last
+        // call was an ordinary pinned swap ran through here, emitted `Bridged` with an operator
+        // chosen destination, and left its output in the router for the next caller to sweep.
+        if (recipientWord == NO_ARGUMENT_WORD && domainWord == NO_ARGUMENT_WORD) {
+            revert BridgePinRequired(last.target, selector);
+        }
+        // The same sentence `_route` says at `out.recipient`. The router has the same address on
+        // every chain (`FD5`) and no function that moves a balance it is not already routing, so
+        // a far side recipient of this contract is money minted into an address nobody can empty,
+        // until the next route on that chain sweeps it to whoever ran it.
+        if (destination.recipient == address(this)) revert SelfRecipientForbidden();
+
         // The canonical encoding assertion runs first. Every word number below is only the
         // argument the reviewer meant while the head offsets are the canonical ones, so a
         // recipient that matches a forged layout is not a recipient this contract verified.
-        _checkBridgeLayout(last, destination.layout, pin.layoutHash, selector);
+        uint256 boundByLayout =
+            _checkBridgeLayout(last, destination.layout, pin.layoutHash, selector, destination.recipient);
 
-        uint8 recipientWord = pin.recipientWord;
         if (recipientWord == NO_ARGUMENT_WORD) {
-            if (destination.recipient != address(0)) {
-                revert BridgeRecipientUnverifiable(last.target, selector);
+            // A `bytes` recipient is bound by the assertion list rather than by a word number,
+            // because it takes two words (length and data) and a bridge can name more than one
+            // of them. Either way something compared it, which is what the log needs.
+            if (boundByLayout == 0) {
+                if (destination.recipient != address(0)) {
+                    revert BridgeRecipientUnverifiable(last.target, selector);
+                }
+            } else if (destination.recipient == address(0)) {
+                revert ZeroAddress();
             }
         } else {
             if (destination.recipient == address(0)) revert ZeroAddress();
@@ -1313,7 +1403,6 @@ contract DeSpellRouter {
             }
         }
 
-        uint8 domainWord = pin.domainWord;
         if (domainWord != NO_ARGUMENT_WORD) {
             uint256 announced = _argumentWord(last.data, domainWord);
             if (announced != destination.destinationDomainOrChainId) {
@@ -1347,22 +1436,44 @@ contract DeSpellRouter {
         Call calldata last,
         LayoutWord[] calldata layout,
         bytes32 expected,
-        bytes4 selector
-    ) private pure {
+        bytes4 selector,
+        address recipient
+    ) private pure returns (uint256 recipientWords) {
         if (expected == bytes32(0)) {
             if (layout.length != 0) revert BridgeLayoutNotDeclared(last.target, selector);
-            return;
+            return 0;
         }
         uint256 length = layout.length;
         if (length == 0 || length > MAX_LAYOUT_WORDS) revert BridgeLayoutLengthInvalid(length);
         bytes32 actual = keccak256(abi.encode(layout));
         if (actual != expected) revert BridgeLayoutHashMismatch(expected, actual);
+        uint256 announced = uint256(uint160(recipient)) << 96;
+        bool lengthAsserted;
         for (uint256 index = 0; index < length; ++index) {
-            uint256 got = _argumentWord(last.data, layout[index].word);
-            if (got != layout[index].value) {
-                revert BridgeLayoutWordMismatch(layout[index].word, layout[index].value, got);
+            uint8 word = layout[index].word;
+            uint256 value = layout[index].value;
+            if (word == LAYOUT_LENGTH_WORD) {
+                if (lengthAsserted) revert DuplicateArgumentWord(word);
+                lengthAsserted = true;
+                if (last.data.length != value) {
+                    revert BridgeCallDataLengthMismatch(value, last.data.length);
+                }
+                continue;
             }
+            if (word >= LAYOUT_RECIPIENT_FLAG) {
+                if (value != 0) revert BridgeLayoutRecipientEntryInvalid(word);
+                word &= LAYOUT_RECIPIENT_FLAG - 1;
+                uint256 carried = _argumentWord(last.data, word);
+                if (carried != announced) revert BridgeLayoutWordMismatch(word, announced, carried);
+                unchecked {
+                    ++recipientWords;
+                }
+                continue;
+            }
+            uint256 got = _argumentWord(last.data, word);
+            if (got != value) revert BridgeLayoutWordMismatch(word, value, got);
         }
+        if (!lengthAsserted) revert BridgeLayoutLengthNotAsserted(last.target, selector);
     }
 
     /// @dev One 32 byte argument word of a call, counted from 0 after the 4 byte selector.
@@ -1512,11 +1623,20 @@ contract DeSpellRouter {
         if (!_transferSucceeded(ok, data)) revert TransferFromFailed(token, from, amount);
     }
 
+    /// @dev The ABI decoder validates a `bool` and reverts with **zero bytes** when the word is
+    ///      neither 0 nor 1, which is a real token behaviour and which threw away the named error
+    ///      the three lines above it exist to produce. Reading the word directly keeps
+    ///      `TransferFailed` / `TransferFromFailed` reachable, so a dirty return is told apart
+    ///      from out of gas and from a pinned target's bare `revert()`.
     function _transferSucceeded(bool ok, bytes memory data) private pure returns (bool) {
         if (!ok) return false;
         if (data.length == 0) return true;
         if (data.length < 32) return false;
-        return abi.decode(data, (bool));
+        uint256 word;
+        assembly ("memory-safe") {
+            word := mload(add(data, 0x20))
+        }
+        return word == 1;
     }
 
     // -- Reentrancy guard ----------------------------------------------------

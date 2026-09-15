@@ -43,7 +43,7 @@ contract RouterPinMutationVectorsTest is CanonicalEncodingBase {
     /// @dev The golden `debridge-create-salted-order` vector in
     ///      `tests/fixtures/router-layout-hash-vectors.json`.
     bytes32 internal constant DLN_GOLDEN_LAYOUT_HASH =
-        0x940040d2eae5d81d9c4d7fd382b2d435651b1b5dd10bea0a5068aa36a6ad43ae;
+        0xe76b0611bc54a69626e4b2a70473e04253404da39d983f0b3fdf1cc4df64683f;
 
     function setUp() public {
         router = new DeSpellRouter(OWNER, FEE_RECIPIENT, GUARDIAN);
@@ -109,9 +109,12 @@ contract RouterPinMutationVectorsTest is CanonicalEncodingBase {
 
     // ── deBridge ────────────────────────────────────────────────────────────
 
+    uint256 internal constant ORDER_CANONICAL_CALLDATA_LENGTH = 4 + (29 * 32);
+    uint256 internal constant CCTP_CANONICAL_CALLDATA_LENGTH = 4 + (7 * 32);
+
     /// @dev Word for word what `routerLayoutForShape` derives for `createSaltedOrder`.
     function _dlnLayout() internal pure returns (DeSpellRouter.LayoutWord[] memory layout) {
-        layout = new DeSpellRouter.LayoutWord[](21);
+        layout = new DeSpellRouter.LayoutWord[](24);
         layout[0] = _word(0, 192);
         layout[1] = _word(2, 832);
         layout[2] = _word(3, 0);
@@ -133,6 +136,9 @@ contract RouterPinMutationVectorsTest is CanonicalEncodingBase {
         layout[18] = _word(26, 0);
         layout[19] = _word(27, 0);
         layout[20] = _word(28, 0);
+        layout[21] = _word(LAYOUT_RECIPIENT_FLAG | 20, 0);
+        layout[22] = _word(LAYOUT_RECIPIENT_FLAG | 22, 0);
+        layout[23] = _word(LAYOUT_LENGTH_WORD, ORDER_CANONICAL_CALLDATA_LENGTH);
     }
 
     function _order(uint256 amount, address receiver) internal view returns (bytes memory) {
@@ -207,7 +213,7 @@ contract RouterPinMutationVectorsTest is CanonicalEncodingBase {
             _spec(
                 DESTINATION_CHAIN_ID,
                 address(orderBridge),
-                address(0),
+                RECIPIENT,
                 ORDER_FIXED_NATIVE_FEE,
                 _dlnLayout()
             )
@@ -218,7 +224,7 @@ contract RouterPinMutationVectorsTest is CanonicalEncodingBase {
         assertEq(
             keccak256(abi.encode(_dlnLayout())),
             DLN_GOLDEN_LAYOUT_HASH,
-            "the 21 word list is not the committed golden vector"
+            "the 24 word list is not the committed golden vector"
         );
     }
 
@@ -288,29 +294,40 @@ contract RouterPinMutationVectorsTest is CanonicalEncodingBase {
     }
 
     /**
-     * @dev Mutation `trailing_bytes`. The TypeScript table records `none`: neither layer
-     *      refuses it. `matchPinCalldata` treats the word count as a lower bound once a shape
-     *      has a dynamic head, and this contract never compares `data.length` with anything.
-     *      Harmless for an ABI decoder, which stops at the head, but it means "byte for byte
-     *      the reviewed call" is not what either layer actually enforces here.
+     * @dev Mutation `trailing_bytes`, which the TypeScript table used to record as `none`:
+     *      neither layer refused it. `matchPinCalldata` treats the word count as a lower bound
+     *      once a shape has a dynamic head, and the contract compared `data.length` with
+     *      nothing. Harmless for an ABI decoder, which stops at the head, but it meant "byte
+     *      for byte the reviewed call" was not what either layer enforced. The assertion list
+     *      now carries the canonical length as its own entry (`M-B`), so it is.
      */
-    function test_trailingBytesAreAcceptedByTheContract() public {
+    function test_trailingBytesAreRefused() public {
         uint256 amountIn = 1_000e18;
         uint256 routed = _routed(amountIn);
         bytes memory padded = bytes.concat(_order(routed, RECIPIENT), abi.encodePacked(uint256(0xdead)));
         _approveRouter(amountIn);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgeCallDataLengthMismatch.selector,
+                ORDER_CANONICAL_CALLDATA_LENGTH,
+                ORDER_CANONICAL_CALLDATA_LENGTH + 32
+            )
+        );
         _runOrder(amountIn, padded);
 
-        assertEq(orderBridge.lastReceiverDst(), abi.encodePacked(RECIPIENT), "recipient held");
-        assertEq(orderBridge.taken(), routed, "the order still carried the routed amount");
+        assertEq(orderBridge.taken(), 0, "the order source was never called");
     }
 
     /**
      * @dev Mutation `amount_word_changed` on the destination side. Word 18 is the data word of
      *      `takeTokenAddress`: the assertion list binds its offset (8) and its length (17) but
      *      never the 20 bytes themselves, and the router has no `BridgeSpec` field for them.
-     *      So the destination token of a deBridge order is a value the route assembler is
-     *      trusted for, exactly like `receiverDst`'s data word 20 (`Q20` option 1).
+     *      So the destination token of a deBridge order stays a value the contract cannot bind:
+     *      it changes per route and `BridgeSpec` has no field it could be compared with. The
+     *      two words that **can** be bound that way, 20 and 22, are recipient-flagged entries
+     *      since `Q20` option 2; this one is checked off chain by `verifyRouterBridgeBytes`
+     *      against the adapter's own quote instead.
      */
     function test_theUnboundTakeTokenDataWordIsAccepted() public {
         uint256 amountIn = 1_000e18;
@@ -325,22 +342,29 @@ contract RouterPinMutationVectorsTest is CanonicalEncodingBase {
 
     /**
      * @dev Mutation `non_minimal_padding`. A 20 byte `bytes` tail leaves 12 bytes of padding
-     *      that no layer inspects. Harmless on its own, recorded so the claim stays honest.
+     *      that no layer used to inspect. The decoded value is the same either way, so this was
+     *      recorded as harmless. It is refused now for a different reason: word 20 is a
+     *      recipient-flagged entry, and that entry compares the **whole word** with the
+     *      announced address left aligned, so the padding has to be zero as well.
      */
-    function test_nonMinimalPaddingInATailIsAccepted() public {
+    function test_nonMinimalPaddingInATailIsRefused() public {
         uint256 amountIn = 1_000e18;
         uint256 routed = _routed(amountIn);
-        bytes memory forged = _setWord(
-            _order(routed, RECIPIENT), 20, (uint256(uint160(RECIPIENT)) << 96) | 0xffffffff
-        );
+        uint256 dirty = (uint256(uint160(RECIPIENT)) << 96) | 0xffffffff;
+        bytes memory forged = _setWord(_order(routed, RECIPIENT), 20, dirty);
         _approveRouter(amountIn);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgeLayoutWordMismatch.selector,
+                uint8(20),
+                uint256(uint160(RECIPIENT)) << 96,
+                dirty
+            )
+        );
         _runOrder(amountIn, forged);
 
-        assertEq(
-            orderBridge.lastReceiverDst(),
-            abi.encodePacked(RECIPIENT),
-            "the padding does not reach the decoded value"
-        );
+        assertEq(orderBridge.taken(), 0, "the order source was never called");
     }
 
     // ── CCTP ────────────────────────────────────────────────────────────────

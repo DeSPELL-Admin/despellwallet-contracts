@@ -33,6 +33,17 @@ import {
  *      is also the reason `contracts/vendor/forge-std/` holds only their import closure.
  */
 abstract contract RouterTestBase is StdAssertions, StdInvariant, StdUtils {
+    /// @dev `DeSpellRouter.LAYOUT_LENGTH_WORD` and `DeSpellRouter.LAYOUT_RECIPIENT_FLAG`, and
+    ///      the canonical calldata length of the two bridge entry points the vectors describe.
+    uint8 internal constant LAYOUT_LENGTH_WORD = 0xff;
+    uint8 internal constant LAYOUT_RECIPIENT_FLAG = 0x80;
+    /// @dev Stargate `sendToken`: four head words, `SendParam`'s seven, and one length word for
+    ///      each of its three empty `bytes` tails, plus the 4 byte selector.
+    uint256 internal constant POOL_CANONICAL_CALLDATA_LENGTH = 4 + (14 * 32);
+    /// @dev deBridge `createSaltedOrder`: six head words, the tuple's eleven, the three 20 byte
+    ///      tails at two words each, six empty tails at one word each, plus the selector.
+    uint256 internal constant ORDER_CANONICAL_CALLDATA_LENGTH = 4 + (29 * 32);
+
     Vm internal constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
 
     /// @dev Marks the contract as a test for the runner.
@@ -146,6 +157,12 @@ abstract contract RouterFixture is RouterTestBase {
     uint8 internal constant NATIVE_BRIDGE_DOMAIN_WORD = 0;
     uint8 internal constant NATIVE_BRIDGE_RECIPIENT_WORD = 1;
 
+    /// @dev `MockWeth.deposit()` takes no argument, so word 0 is whatever a test appends after
+    ///      the selector. One test re-pins it with this number to build the one shape the
+    ///      contract still accepts with no recipient: a bridge pin that names the destination
+    ///      and nothing else.
+    uint8 internal constant WETH_DEPOSIT_DOMAIN_WORD = 0;
+
     /// @dev `sendToken((uint32,bytes32,uint256,uint256,bytes,bytes,bytes),(uint256,uint256),address)`
     ///      has a four word head, so the canonical `SendParam` offset is `0x80` and the two
     ///      bound arguments sit immediately behind it. Every one of these numbers is only
@@ -168,6 +185,8 @@ abstract contract RouterFixture is RouterTestBase {
     uint8 internal constant ORDER_TAKE_TOKEN_LENGTH_WORD = 17;
     uint8 internal constant ORDER_RECEIVER_LENGTH_WORD = 19;
     uint8 internal constant ORDER_RECEIVER_DATA_WORD = 20;
+    uint8 internal constant ORDER_AUTHORITY_LENGTH_WORD = 21;
+    uint8 internal constant ORDER_AUTHORITY_DATA_WORD = 22;
     uint8 internal constant ORDER_ALLOWED_TAKER_LENGTH_WORD = 23;
     uint8 internal constant ORDER_EXTERNAL_CALL_LENGTH_WORD = 24;
     uint8 internal constant ORDER_CANCEL_BENEFICIARY_LENGTH_WORD = 25;
@@ -587,10 +606,14 @@ abstract contract RouterFixture is RouterTestBase {
         return DeSpellRouter.LayoutWord({word: word, value: value});
     }
 
-    /// @dev The pool's assertion: word 0 is the `SendParam` offset and it must be canonical.
+    /// @dev The pool's assertion: word 0 is the `SendParam` offset and it must be canonical,
+    ///      and the call is exactly as long as the reviewed encoding. The length entry is what
+    ///      keeps trailing bytes out: an ABI decoder stops at the head and would never have
+    ///      noticed them, so "byte for byte the reviewed call" needed a line of its own.
     function _poolLayout() internal pure returns (DeSpellRouter.LayoutWord[] memory layout) {
-        layout = new DeSpellRouter.LayoutWord[](1);
+        layout = new DeSpellRouter.LayoutWord[](2);
         layout[0] = _layoutWord(POOL_OFFSET_WORD, POOL_CANONICAL_OFFSET);
+        layout[1] = _layoutWord(LAYOUT_LENGTH_WORD, POOL_CANONICAL_CALLDATA_LENGTH);
     }
 
     /// @dev The order source's assertion. The far-side recipient of a DLN order is a `bytes`
@@ -599,14 +622,20 @@ abstract contract RouterFixture is RouterTestBase {
     ///      an order carry an arbitrary destination call. Word numbers were measured from the
     ///      encoding this fixture builds, not copied from a table.
     function _orderLayout() internal pure returns (DeSpellRouter.LayoutWord[] memory layout) {
-        layout = new DeSpellRouter.LayoutWord[](7);
+        layout = new DeSpellRouter.LayoutWord[](10);
         layout[0] = _layoutWord(ORDER_OFFSET_WORD, ORDER_CANONICAL_OFFSET);
         layout[1] = _layoutWord(ORDER_TAKE_TOKEN_LENGTH_WORD, 20);
         layout[2] = _layoutWord(ORDER_RECEIVER_LENGTH_WORD, 20);
-        layout[3] = _layoutWord(ORDER_RECEIVER_DATA_WORD, uint256(uint160(RECIPIENT)) << 96);
+        layout[3] = _layoutWord(ORDER_AUTHORITY_LENGTH_WORD, 20);
         layout[4] = _layoutWord(ORDER_ALLOWED_TAKER_LENGTH_WORD, 0);
         layout[5] = _layoutWord(ORDER_EXTERNAL_CALL_LENGTH_WORD, 0);
         layout[6] = _layoutWord(ORDER_CANCEL_BENEFICIARY_LENGTH_WORD, 0);
+        // The two words that carry the far-side address, bound to `BridgeSpec.recipient`
+        // rather than to a literal: a `bytes` address is left aligned and takes two words, and
+        // a DLN order carries two of them, so `recipientWord` could name neither one.
+        layout[7] = _layoutWord(LAYOUT_RECIPIENT_FLAG | ORDER_RECEIVER_DATA_WORD, 0);
+        layout[8] = _layoutWord(LAYOUT_RECIPIENT_FLAG | ORDER_AUTHORITY_DATA_WORD, 0);
+        layout[9] = _layoutWord(LAYOUT_LENGTH_WORD, ORDER_CANONICAL_CALLDATA_LENGTH);
     }
 
     function _layoutHash(DeSpellRouter.LayoutWord[] memory layout) internal pure returns (bytes32) {
@@ -2428,15 +2457,33 @@ contract DeSpellRouterBridgeTest is RouterFixture {
         vm.stopPrank();
     }
 
-    /// @notice A bridge whose pin declares no recipient word must be called with
-    ///         `recipient == address(0)`. Announcing one this contract cannot check would put
-    ///         an unverified address in the log, which is the thing the path avoids.
+    /// @notice A bridge whose pin declares no recipient word, and whose assertion list binds no
+    ///         recipient either, must be called with `recipient == address(0)`. Announcing one
+    ///         this contract cannot check would put an unverified address in the log, which is
+    ///         the thing the path avoids.
+    /// @dev The pin below declares the destination word and nothing else, which is what makes
+    ///      it a bridge pin at all: a pin with neither word is refused one line earlier with
+    ///      `BridgePinRequired`, because then the whole route would have been compared with
+    ///      nothing.
     function test_bridge_recipientUnverifiableWhenThePinDeclaresNoWord() public {
+        vm.prank(OWNER);
+        router.setPin(
+            address(weth),
+            MockWeth.deposit.selector,
+            true,
+            false,
+            NO_WORD,
+            WETH_DEPOSIT_DOMAIN_WORD,
+            address(weth).codehash,
+            bytes32(0),
+            address(0)
+        );
+
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
         calls[0] = DeSpellRouter.Call({
             target: address(weth),
             value: 0,
-            data: abi.encodeWithSelector(MockWeth.deposit.selector)
+            data: abi.encodePacked(MockWeth.deposit.selector, bytes32(uint256(DESTINATION_DOMAIN)))
         });
 
         vm.prank(USER);
@@ -2447,6 +2494,33 @@ contract DeSpellRouterBridgeTest is RouterFixture {
         );
         router.bridge(
             _pull(address(tokenIn), 1e18), calls, _fee(0, address(0), 0), _bridgeTo(address(weth), RECIPIENT)
+        );
+    }
+
+    /// @notice And the rule that makes the one above reachable at all: the last call of a
+    ///         `bridge` route has to run a bridge pin. Without this line `bridge` accepted a
+    ///         route that bridged nothing, emitted `Bridged` with an operator chosen
+    ///         destination, and left the last call's output in the router for the next caller
+    ///         to sweep (2026-09-15 Solidity audit `M2`).
+    function test_bridge_lastCallMustRunABridgePin() public {
+        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
+        calls[0] = DeSpellRouter.Call({
+            target: address(weth),
+            value: 0,
+            data: abi.encodeWithSelector(MockWeth.deposit.selector)
+        });
+
+        vm.prank(USER);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgePinRequired.selector, address(weth), MockWeth.deposit.selector
+            )
+        );
+        router.bridge(
+            _pull(address(tokenIn), 1e18),
+            calls,
+            _fee(0, address(0), 0),
+            _bridgeSpec(DESTINATION_DOMAIN, address(weth), address(0), 0, _noLayout())
         );
     }
 
@@ -2626,15 +2700,26 @@ contract DeSpellRouterBridgeTest is RouterFixture {
         bytes4 selector = MockTokenMessenger.depositForBurn.selector;
         assertEq(eoa.code.length, 0, "the target of this test is supposed to have no code");
 
+        // The pin declares the destination word so it is a bridge pin: since 2026-09-15 the last
+        // call of a `bridge` route has to be one, and a pin with no argument word is refused a
+        // step earlier with `BridgePinRequired`.
         vm.prank(OWNER);
-        router.setPin(eoa, selector, true, false, NO_WORD, NO_WORD, bytes32(0), bytes32(0), address(0));
+        router.setPin(
+            eoa, selector, true, false, NO_WORD, CCTP_DOMAIN_WORD, bytes32(0), bytes32(0), address(0)
+        );
 
         uint256 amount = 1_000e18;
         tokenIn.mint(USER, amount);
         uint256 userBefore = tokenIn.balanceOf(USER);
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
-        calls[0] = DeSpellRouter.Call({target: eoa, value: 0, data: abi.encodeWithSelector(selector)});
+        calls[0] = DeSpellRouter.Call({
+            target: eoa,
+            value: 0,
+            data: abi.encodePacked(
+                selector, bytes32(uint256(0)), bytes32(uint256(DESTINATION_DOMAIN))
+            )
+        });
 
         vm.startPrank(USER);
         tokenIn.approve(address(router), amount);
@@ -2643,7 +2728,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
             _pull(address(tokenIn), amount),
             calls,
             _fee(0, address(0), 0),
-            _bridgeSpec(DESTINATION_DOMAIN, eoa, address(0))
+            _bridgeSpec(DESTINATION_DOMAIN, eoa, address(0), 0, _noLayout())
         );
         vm.stopPrank();
 
@@ -2794,7 +2879,10 @@ contract DeSpellRouterBridgeTest is RouterFixture {
             )
         );
 
-        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
+        // The evil call sits before the bridge, because since 2026-09-15 the last call of a
+        // `bridge` route has to run a bridge pin and this DEX pin is not one.
+        DeSpellRouter.Call[] memory outer = _approveAndBurn(1e18);
+        DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](3);
         calls[0] = DeSpellRouter.Call({
             target: address(evil),
             value: 0,
@@ -2802,6 +2890,8 @@ contract DeSpellRouterBridgeTest is RouterFixture {
                 MockReentrantDex.swap.selector, address(tokenIn), uint256(0), address(tokenOut)
             )
         });
+        calls[1] = outer[0];
+        calls[2] = outer[1];
 
         vm.startPrank(USER);
         tokenIn.approve(address(router), 1e18);
@@ -2813,7 +2903,10 @@ contract DeSpellRouterBridgeTest is RouterFixture {
             )
         );
         router.bridge(
-            _pull(address(tokenIn), 1e18), calls, _fee(0, address(0), 0), _bridgeTo(address(evil), address(0))
+            _pull(address(tokenIn), 1e18),
+            calls,
+            _fee(0, address(0), 0),
+            _bridgeTo(address(messenger), RECIPIENT)
         );
         vm.stopPrank();
     }
@@ -3106,7 +3199,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
             _approveAndOrder(routed, ORDER_FIXED_NATIVE_FEE, RECIPIENT),
             _fee(0, address(0), 0),
             _bridgeSpec(
-                DESTINATION_CHAIN_ID, address(orderBridge), address(0), ORDER_FIXED_NATIVE_FEE, _orderLayout()
+                DESTINATION_CHAIN_ID, address(orderBridge), RECIPIENT, ORDER_FIXED_NATIVE_FEE, _orderLayout()
             )
         );
         vm.stopPrank();
@@ -3140,7 +3233,7 @@ contract DeSpellRouterBridgeTest is RouterFixture {
             _approveAndOrder(routed, ORDER_FIXED_NATIVE_FEE, stranger),
             _fee(0, address(0), 0),
             _bridgeSpec(
-                DESTINATION_CHAIN_ID, address(orderBridge), address(0), ORDER_FIXED_NATIVE_FEE, _orderLayout()
+                DESTINATION_CHAIN_ID, address(orderBridge), RECIPIENT, ORDER_FIXED_NATIVE_FEE, _orderLayout()
             )
         );
         vm.stopPrank();
@@ -3450,7 +3543,9 @@ contract DeSpellRouterBridgeTest is RouterFixture {
 
     /// @notice Whatever the announced recipient is, it has to be the one in the calldata.
     function testFuzz_bridgeRecipientIsAlwaysBoundToTheCallData(address announced) public {
-        vm.assume(announced != address(0) && announced != RECIPIENT);
+        // The router itself is refused a line earlier, by name (`SelfRecipientForbidden`), so
+        // it is not a counterexample to this property.
+        vm.assume(announced != address(0) && announced != RECIPIENT && announced != address(router));
 
         vm.startPrank(USER);
         tokenIn.approve(address(router), 1e18);
@@ -3584,6 +3679,8 @@ contract RouterHandler is StdUtils {
     uint32 internal constant DESTINATION_EID = 30_110;
     uint8 internal constant POOL_OFFSET_WORD = 0;
     uint256 internal constant POOL_CANONICAL_OFFSET = 0x80;
+    uint8 internal constant LAYOUT_LENGTH_WORD = 0xff;
+    uint256 internal constant POOL_CANONICAL_CALLDATA_LENGTH = 4 + (14 * 32);
 
     DeSpellRouter internal immutable router;
     MockERC20 internal immutable tokenIn;
@@ -4347,8 +4444,10 @@ contract RouterHandler is StdUtils {
 
     /// @dev The pool pin's assertion: word 0 is the `SendParam` offset and it is canonical.
     function _poolLayout() private pure returns (DeSpellRouter.LayoutWord[] memory layout) {
-        layout = new DeSpellRouter.LayoutWord[](1);
+        layout = new DeSpellRouter.LayoutWord[](2);
         layout[0] = DeSpellRouter.LayoutWord({word: POOL_OFFSET_WORD, value: POOL_CANONICAL_OFFSET});
+        layout[1] =
+            DeSpellRouter.LayoutWord({word: LAYOUT_LENGTH_WORD, value: POOL_CANONICAL_CALLDATA_LENGTH});
     }
 
     function _burnCall(uint256 amount, address mintRecipient)
@@ -4555,15 +4654,15 @@ contract DeSpellRouterInvariantTest is RouterFixture {
  *      fixture holds, so the two sides cannot drift apart silently.
  */
 contract DeSpellRouterLayoutHashTest is RouterTestBase {
-    /// @dev `stargate-send-token`, the production nine word assertion.
+    /// @dev `stargate-send-token`, the production ten word assertion.
     bytes32 internal constant VECTOR_STARGATE =
-        0xe5e01f3820c96334fc39795228af2da24c1f745c776001d50cb76dc7c166b153;
+        0x5d658e8484be62dbc3d162e3bb3c58eae30be970272aeb8f632f2451851d0ca8;
     /// @dev `two-words`.
     bytes32 internal constant VECTOR_TWO_WORDS =
         0xf63be956f2986bcffc54028a2b14679c425df850ae5ace0b0de5c2862a98cd47;
-    /// @dev `debridge-create-salted-order`, the production twenty one word assertion.
+    /// @dev `debridge-create-salted-order`, the production twenty four word assertion.
     bytes32 internal constant VECTOR_DEBRIDGE =
-        0x940040d2eae5d81d9c4d7fd382b2d435651b1b5dd10bea0a5068aa36a6ad43ae;
+        0xe76b0611bc54a69626e4b2a70473e04253404da39d983f0b3fdf1cc4df64683f;
     /// @dev `thirty-two-words`.
     bytes32 internal constant VECTOR_THIRTY_TWO =
         0xba4b5003ad3569e2e15c0a684526468fc9b3f13a9714af832e231ece2577aa56;
@@ -4577,7 +4676,7 @@ contract DeSpellRouterLayoutHashTest is RouterTestBase {
     function test_layoutHashGoldenVectors() public pure {
         // Stargate `sendToken`: four head offsets, three empty tail lengths, the reviewed
         // `lzTokenFee` zero and `refundAddress` bound to the router.
-        DeSpellRouter.LayoutWord[] memory stargate = new DeSpellRouter.LayoutWord[](9);
+        DeSpellRouter.LayoutWord[] memory stargate = new DeSpellRouter.LayoutWord[](10);
         stargate[0] = DeSpellRouter.LayoutWord({word: 0, value: 128});
         stargate[1] = DeSpellRouter.LayoutWord({word: 2, value: 0});
         stargate[2] = DeSpellRouter.LayoutWord({word: 3, value: uint256(uint160(VECTOR_ROUTER))});
@@ -4587,6 +4686,10 @@ contract DeSpellRouterLayoutHashTest is RouterTestBase {
         stargate[6] = DeSpellRouter.LayoutWord({word: 11, value: 0});
         stargate[7] = DeSpellRouter.LayoutWord({word: 12, value: 0});
         stargate[8] = DeSpellRouter.LayoutWord({word: 13, value: 0});
+        stargate[9] = DeSpellRouter.LayoutWord({
+            word: LAYOUT_LENGTH_WORD,
+            value: POOL_CANONICAL_CALLDATA_LENGTH
+        });
         assertEq(keccak256(abi.encode(stargate)), VECTOR_STARGATE, "stargate-send-token");
 
         DeSpellRouter.LayoutWord[] memory two = new DeSpellRouter.LayoutWord[](2);
@@ -4595,8 +4698,9 @@ contract DeSpellRouterLayoutHashTest is RouterTestBase {
         assertEq(keccak256(abi.encode(two)), VECTOR_TWO_WORDS, "two-words");
 
         // deBridge `createSaltedOrder`: ten head offsets across both levels, the nine tail
-        // lengths that place them, and the two reviewed constants.
-        DeSpellRouter.LayoutWord[] memory dln = new DeSpellRouter.LayoutWord[](21);
+        // lengths that place them, the two reviewed constants, the two recipient-flagged words
+        // that carry the far-side address, and the canonical calldata length.
+        DeSpellRouter.LayoutWord[] memory dln = new DeSpellRouter.LayoutWord[](24);
         dln[0] = DeSpellRouter.LayoutWord({word: 0, value: 192});
         dln[1] = DeSpellRouter.LayoutWord({word: 2, value: 832});
         dln[2] = DeSpellRouter.LayoutWord({word: 3, value: 0});
@@ -4618,6 +4722,12 @@ contract DeSpellRouterLayoutHashTest is RouterTestBase {
         dln[18] = DeSpellRouter.LayoutWord({word: 26, value: 0});
         dln[19] = DeSpellRouter.LayoutWord({word: 27, value: 0});
         dln[20] = DeSpellRouter.LayoutWord({word: 28, value: 0});
+        dln[21] = DeSpellRouter.LayoutWord({word: LAYOUT_RECIPIENT_FLAG | 20, value: 0});
+        dln[22] = DeSpellRouter.LayoutWord({word: LAYOUT_RECIPIENT_FLAG | 22, value: 0});
+        dln[23] = DeSpellRouter.LayoutWord({
+            word: LAYOUT_LENGTH_WORD,
+            value: ORDER_CANONICAL_CALLDATA_LENGTH
+        });
         assertEq(keccak256(abi.encode(dln)), VECTOR_DEBRIDGE, "debridge-create-salted-order");
 
         DeSpellRouter.LayoutWord[] memory ceiling = new DeSpellRouter.LayoutWord[](32);
