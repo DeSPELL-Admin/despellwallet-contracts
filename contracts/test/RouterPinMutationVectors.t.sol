@@ -85,9 +85,11 @@ contract RouterPinMutationVectorsTest is CanonicalEncodingBase {
             CCTP_RECIPIENT_WORD,
             CCTP_DOMAIN_WORD,
             address(messenger).codehash,
-            // A fully static head has no offset to forge, so `routerLayoutForShape` returns an
-            // empty list and `assertPinIsRepresentable` refuses a pin that carries one.
-            bytes32(0),
+            // A fully static head has no offset to forge, which was read until 2026-09-15 as
+            // "there is nothing to assert". The reviewer did write a value for word 4, and
+            // `setPin` only forbids a `layoutHash` when **both** word numbers are absent, so a
+            // constants-only list is exactly what this pin can hold (`H-A`).
+            keccak256(abi.encode(_cctpLayout())),
             address(0)
         );
         router.setPin(
@@ -139,6 +141,14 @@ contract RouterPinMutationVectorsTest is CanonicalEncodingBase {
         layout[21] = _word(LAYOUT_RECIPIENT_FLAG | 20, 0);
         layout[22] = _word(LAYOUT_RECIPIENT_FLAG | 22, 0);
         layout[23] = _word(LAYOUT_LENGTH_WORD, ORDER_CANONICAL_CALLDATA_LENGTH);
+    }
+
+    /// @dev Word for word what `routerLayoutForShape` derives for `depositForBurn`: the one
+    ///      reviewed constant the shape declares, and the canonical calldata length.
+    function _cctpLayout() internal pure returns (DeSpellRouter.LayoutWord[] memory layout) {
+        layout = new DeSpellRouter.LayoutWord[](2);
+        layout[0] = _word(CCTP_DESTINATION_CALLER_WORD, 0);
+        layout[1] = _word(0xff, CCTP_CANONICAL_CALLDATA_LENGTH);
     }
 
     function _order(uint256 amount, address receiver) internal view returns (bytes memory) {
@@ -404,13 +414,7 @@ contract RouterPinMutationVectorsTest is CanonicalEncodingBase {
             _pull(address(tokenIn), amount),
             _cctpCalls(_routed(amount), burnData),
             _fee(),
-            _spec(
-                CCTP_DOMAIN,
-                address(messenger),
-                RECIPIENT,
-                0,
-                new DeSpellRouter.LayoutWord[](0)
-            )
+            _spec(CCTP_DOMAIN, address(messenger), RECIPIENT, 0, _cctpLayout())
         );
     }
 
@@ -426,32 +430,36 @@ contract RouterPinMutationVectorsTest is CanonicalEncodingBase {
     }
 
     /**
-     * @dev **The reviewed `constant` word is enforced off chain only.**
+     * @dev **The reviewed `constant` word is bound on chain.**
      *
      *      `CCTP_DEPOSIT_FOR_BURN_SHAPE` declares word 4 (`destinationCaller`) as a `constant`
-     *      of 32 zero bytes, and `matchPinCalldata` compares it. On chain nothing does:
-     *      `routerLayoutForShape` returns an empty list for a fully static head, so the pin's
-     *      `layoutHash` is `bytes32(0)`, `_checkBridgeLayout` returns immediately, and
-     *      `assertPinIsRepresentable` refuses any attempt to give such a pin a list. A route
-     *      assembler that is compromised or wrong can therefore name an arbitrary
-     *      `destinationCaller` and the transfer still leaves this chain: the mint on the
-     *      destination becomes callable by that address alone.
+     *      of 32 zero bytes, and `matchPinCalldata` compares it. Until 2026-09-15 nothing on
+     *      chain did: `routerLayoutForShape` returned an empty list for a fully static head, so
+     *      the pin's `layoutHash` was `bytes32(0)` and `_checkBridgeLayout` returned
+     *      immediately. A route assembler that was compromised or wrong could therefore name an
+     *      arbitrary `destinationCaller` and the transfer still left this chain, with the mint
+     *      on the destination callable by that address alone. This was the only bridge pin the
+     *      deploy script actually writes.
      */
-    function test_cctp_theReviewedConstantWordIsNotBoundOnChain() public {
+    function test_cctp_theReviewedConstantWordIsBoundOnChain() public {
         uint256 amountIn = 1_000e18;
         uint256 routed = _routed(amountIn);
         bytes memory forged = _setWord(
             _burn(routed, RECIPIENT), CCTP_DESTINATION_CALLER_WORD, uint256(uint160(ATTACKER))
         );
         _approveRouter(amountIn);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgeLayoutWordMismatch.selector,
+                CCTP_DESTINATION_CALLER_WORD,
+                uint256(0),
+                uint256(uint160(ATTACKER))
+            )
+        );
         _runBurn(amountIn, forged);
 
-        assertEq(
-            messenger.lastDestinationCaller(),
-            bytes32(uint256(uint160(ATTACKER))),
-            "an unreviewed destinationCaller reached the bridge"
-        );
-        assertEq(messenger.lastMintRecipient(), bytes32(uint256(uint160(RECIPIENT))), "recipient held");
+        assertEq(messenger.calls(), 0, "the messenger was never called");
     }
 
     /**
@@ -470,73 +478,25 @@ contract RouterPinMutationVectorsTest is CanonicalEncodingBase {
         assertEq(messenger.lastMaxFee(), routed, "the whole routed amount was offered as fee");
     }
 
-    /**
-     * @dev **The fix for the test above is a pin change, not a contract change.**
-     *
-     *      `setPin` only forbids a `layoutHash` when *both* word numbers are
-     *      `NO_ARGUMENT_WORD` (`PinLayoutWithoutArgumentWord`). CCTP's pin declares two, so
-     *      the deployed contract already accepts a constants-only assertion list for it and
-     *      `_checkBridgeLayout` compares every word in it. What refuses to build such a list
-     *      today is `lib/router/pins.ts`: `routerLayoutForShape` returns an empty list for a
-     *      shape with no dynamic head word, and `assertPinIsRepresentable` throws
-     *      "a layout assertion would be a claim nothing needs" if one is attached anyway.
-     *
-     *      This test re-pins the messenger with the one word list that shape's `constant`
-     *      already states, and the same forged calldata is refused. The router about to be
-     *      frozen needs no change for this.
-     */
-    function test_cctp_aConstantsOnlyLayoutWouldBindTheReviewedWord() public {
-        DeSpellRouter.LayoutWord[] memory layout = new DeSpellRouter.LayoutWord[](1);
-        layout[0] = _word(CCTP_DESTINATION_CALLER_WORD, 0);
-
-        vm.prank(OWNER);
-        router.setPin(
-            address(messenger),
-            MockTokenMessenger.depositForBurn.selector,
-            true,
-            false,
-            CCTP_RECIPIENT_WORD,
-            CCTP_DOMAIN_WORD,
-            address(messenger).codehash,
-            keccak256(abi.encode(layout)),
-            address(0)
-        );
-
-        uint256 amountIn = 1_000e18;
-        uint256 routed = _routed(amountIn);
-        bytes memory forged = _setWord(
-            _burn(routed, RECIPIENT), CCTP_DESTINATION_CALLER_WORD, uint256(uint160(ATTACKER))
-        );
-        _approveRouter(amountIn);
-
-        DeSpellRouter.Call[] memory calls = _cctpCalls(routed, forged);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                DeSpellRouter.BridgeLayoutWordMismatch.selector,
-                CCTP_DESTINATION_CALLER_WORD,
-                uint256(0),
-                uint256(uint160(ATTACKER))
-            )
-        );
-        vm.prank(USER);
-        router.bridge(
-            _pull(address(tokenIn), amountIn),
-            calls,
-            _fee(),
-            _spec(CCTP_DOMAIN, address(messenger), RECIPIENT, 0, layout)
-        );
-    }
-
-    /// @dev Trailing bytes on a fully static head: refused off chain, accepted on chain.
-    function test_cctp_trailingBytesAreAcceptedOnChain() public {
+    /// @dev Trailing bytes on a fully static head: refused off chain, and since the pin carries
+    ///      the canonical calldata length, refused on chain as well (`M-B`).
+    function test_cctp_trailingBytesAreRefusedOnChain() public {
         uint256 amountIn = 1_000e18;
         uint256 routed = _routed(amountIn);
         bytes memory padded =
             bytes.concat(_burn(routed, RECIPIENT), abi.encodePacked(uint256(0xdead)));
         _approveRouter(amountIn);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgeCallDataLengthMismatch.selector,
+                CCTP_CANONICAL_CALLDATA_LENGTH,
+                CCTP_CANONICAL_CALLDATA_LENGTH + 32
+            )
+        );
         _runBurn(amountIn, padded);
 
-        assertEq(messenger.calls(), 1, "the padded call still ran");
+        assertEq(messenger.calls(), 0, "the padded call was never made");
     }
 
     /// @dev The recipient word is compared as a whole 32 byte word, so upper-byte rubbish fails.
