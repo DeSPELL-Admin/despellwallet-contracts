@@ -398,6 +398,28 @@ contract MockPinTarget {
 }
 
 /**
+ * @notice Permit2's `approve(address token, address spender, uint160 amount, uint48 expiration)`
+ *         shape, which is the pin the swap path assertion exists for.
+ * @dev Four static head words and no bridge argument at all, so before 2026-09-15 its pin could
+ *      carry no `layoutHash` and the only thing binding `spender` to one chain's Universal
+ *      Router was the TypeScript shape. A route assembled anywhere else could name any spender
+ *      and the allowlist would still say "Permit2's approve may be called". The assertion list
+ *      is that binding written where the contract can hold it.
+ */
+contract MockPermit2 {
+    struct Allowance {
+        uint160 amount;
+        uint48 expiration;
+    }
+
+    mapping(address token => mapping(address spender => Allowance allowance)) public allowances;
+
+    function approve(address token, address spender, uint160 amount, uint48 expiration) external {
+        allowances[token][spender] = Allowance({amount: amount, expiration: expiration});
+    }
+}
+
+/**
  * @notice A Stargate shaped bridge: the first argument is a dynamic tuple, the messaging fee
  *         arrives as `msg.value`, and the pool pulls the ERC-20 itself.
  * @dev This is the shape the canonical-encoding assertion exists for. `sendToken`'s head is

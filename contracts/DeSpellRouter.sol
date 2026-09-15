@@ -118,6 +118,15 @@ pragma solidity 0.8.28;
  *         the founder's "10 USD per transaction" is turned into token units by the bootstrap
  *         scripts, which print what they computed. Raising a cap or turning enforcement off
  *         waits the same 24 hours as a pin add; lowering a cap is immediate.
+ *     17. **A pin's reviewed constants are checked on chain on every door, not only on the
+ *         bridge.** `Call` carries the canonical-encoding assertion its pin committed to, and
+ *         `_checkPin` evaluates it. The pin this exists for is Permit2's
+ *         `approve(token, spender, amount, expiration)`, whose review binds `spender` to one
+ *         chain's Universal Router: that binding was real in `lib/security/pin-argument-shape.ts`
+ *         and absent here, so the allowlist said "Permit2's approve may be called" while
+ *         nothing on chain said to whom. A bridge pin still carries its list in `BridgeSpec`,
+ *         because that list is the only one that can name the far-side recipient and the
+ *         recipient lives nowhere else.
  *
  *      ## The security claim, stated so it can be checked
  *
@@ -135,8 +144,8 @@ pragma solidity 0.8.28;
  *         that needed it. That closes the case the sweep never covered: a token that is
  *         neither the input nor the output of this route.
  *      3. **No arbitrary call target.** Every call in the route is checked against an
- *         owner-curated pin: target, selector, and (unless the target is a proxy) the
- *         keccak256 of its runtime code. `approve` is checked against the spender instead
+ *         owner-curated pin: target, selector, (unless the target is a proxy) the
+ *         keccak256 of its runtime code, and every calldata word the review bound to a value. `approve` is checked against the spender instead
  *         of the token, because the token is the user's own asset while the spender is the
  *         address that receives power over it, and the token still has to be a contract.
  *      4. **No DELEGATECALL anywhere.** The `Call` struct has no call-type field, so the
@@ -386,10 +395,17 @@ contract DeSpellRouter {
 
     /// @notice One step of the route. There is deliberately no call-type field: the router
     ///         can only CALL, never DELEGATECALL or CALLCODE.
+    /// @dev `layout` is the canonical-encoding assertion this call's pin committed to, for
+    ///      every pin except a bridge pin. A bridge pin's assertion travels in `BridgeSpec`
+    ///      instead, because it is checked against the announcement before any balance moves
+    ///      and it is the only one that can name the far-side recipient; this field must be
+    ///      empty for such a call. A pin whose `layoutHash` is zero takes an empty list here
+    ///      and refuses a non-empty one, so a list nothing compares cannot ride along.
     struct Call {
         address target;
         uint256 value;
         bytes data;
+        LayoutWord[] layout;
     }
 
     /// @notice The DeSpell fee for this route. `ratePpb` is clamped up to `SWAP_FLOOR_PPB`
@@ -732,9 +748,13 @@ contract DeSpellRouter {
     error PinIsBridgeOnly(address target, bytes4 selector);
     error PinSelectorForbidden(bytes4 selector);
     error PinArgumentWordsForbidden(address target, bytes4 selector);
-    /// @notice A pin carries a canonical-encoding assertion but declares no argument word, so
-    ///         it is not a bridge pin and nothing would ever evaluate that assertion.
-    error PinLayoutWithoutArgumentWord(address target, bytes4 selector);
+    /// @notice The call carries a canonical-encoding assertion but its pin is a bridge pin, and
+    ///         a bridge pin's assertion travels in `BridgeSpec` where the announced recipient
+    ///         can be compared with it.
+    error PinLayoutForbidden(address target, bytes4 selector);
+    /// @notice An assertion outside the bridge path named a word that must hold the announced
+    ///         far-side recipient. There is no announced recipient there to compare it with.
+    error LayoutRecipientFlagForbidden(uint8 word);
     error ArgumentWordOutOfRange(uint8 word);
     error DuplicateArgumentWord(uint8 word);
     error CodeHashMismatch(address target, bytes32 expected, bytes32 actual);
@@ -1354,15 +1374,12 @@ contract DeSpellRouter {
         if (recipientWord != NO_ARGUMENT_WORD && recipientWord == domainWord) {
             revert DuplicateArgumentWord(recipientWord);
         }
-        // Only `bridge` reads `layoutHash`, and only a pin that declares an argument word is
-        // a bridge pin. So a pin with an assertion and no argument word is a pin whose
-        // assertion is never evaluated: it would run through `swap` and `deposit`, from any
-        // position in the route, carrying a promise nothing checks. `lib/router/pins.ts`
-        // already refused that combination off chain; this is the immutable half holding the
-        // same invariant.
-        if (layoutHash != bytes32(0) && recipientWord == NO_ARGUMENT_WORD && domainWord == NO_ARGUMENT_WORD) {
-            revert PinLayoutWithoutArgumentWord(target, selector);
-        }
+        // A pin with an assertion and no argument word used to be refused here, because until
+        // 2026-09-15 only `bridge` ever read `layoutHash` and the other two doors had nowhere
+        // to put the list. `Call` carries one now, so such a pin is not a promise nobody
+        // checks: `_checkPin` evaluates it on every door. What is still refused is the same
+        // assertion on an `approve` pin, one rule above, because that selector's two words are
+        // the router's own and the pin is keyed by the spender rather than by the target.
 
         return Pin({
             allowed: allowed,
@@ -1631,10 +1648,10 @@ contract DeSpellRouter {
             bytes4 selector = bytes4(item.data[0:4]);
             if (selector == SELECTOR_APPROVE) {
                 if (item.value != 0) revert ApproveValueForbidden(index);
-                address spender = _checkApprove(index, item.target, item.data, entry);
+                address spender = _checkApprove(index, item.target, item.data, item.layout, entry);
                 _recordApproval(item.target, spender);
             } else {
-                bool bridgePin = _checkPin(item.target, selector, entry);
+                bool bridgePin = _checkPin(item.target, selector, entry, item.data, item.layout);
                 if (bridgePin && index + 1 != length) {
                     revert BridgePinNotLast(index, item.target, selector);
                 }
@@ -1702,18 +1719,20 @@ contract DeSpellRouter {
      *      bytes fails closed. That is the same rule hook v3 applies to the same selector.
      * @return spender The pinned spender this approval points at.
      */
-    function _checkApprove(uint256 index, address target, bytes calldata data, Entry entry)
-        private
-        view
-        returns (address spender)
-    {
+    function _checkApprove(
+        uint256 index,
+        address target,
+        bytes calldata data,
+        LayoutWord[] calldata layout,
+        Entry entry
+    ) private view returns (address spender) {
         if (data.length != APPROVE_CALLDATA_LENGTH) revert MalformedApprove(index);
         uint256 word = uint256(bytes32(data[4:36]));
         if (word > type(uint160).max) revert MalformedApprove(index);
         if (uint256(bytes32(data[36:68])) == type(uint256).max) revert UnboundedApprove(index);
         if (target.code.length == 0) revert ApproveTargetHasNoCode(index, target);
         spender = address(uint160(word));
-        _checkPin(spender, SELECTOR_APPROVE, entry);
+        _checkPin(spender, SELECTOR_APPROVE, entry, data, layout);
     }
 
     /**
@@ -1740,7 +1759,13 @@ contract DeSpellRouter {
      * @return bridgePin Whether this pin declares an argument word, which its caller needs in
      *         order to refuse it anywhere but the last call of the route.
      */
-    function _checkPin(address target, bytes4 selector, Entry entry) private view returns (bool bridgePin) {
+    function _checkPin(
+        address target,
+        bytes4 selector,
+        Entry entry,
+        bytes calldata data,
+        LayoutWord[] calldata layout
+    ) private view returns (bool bridgePin) {
         Pin storage pin = pins[pinKey(target, selector)];
         if (!pin.allowed) revert TargetNotPinned(target, selector);
         if (target.code.length == 0) revert PinTargetHasNoCode(target, selector);
@@ -1764,6 +1789,17 @@ contract DeSpellRouter {
             bytes32 actual = target.codehash;
             if (actual != expected) revert CodeHashMismatch(target, expected, actual);
         }
+
+        // The canonical-encoding assertion, for every pin that is not a bridge pin. A bridge
+        // pin's list is checked in `_checkBridgeArguments` instead: that is the only frame that
+        // holds `BridgeSpec.recipient`, and a bridge assertion can name words that must carry
+        // it. Evaluating the same list twice would cost gas to reach the same verdict, so the
+        // rule here is that a bridge call carries no list of its own at all.
+        if (bridgePin) {
+            if (layout.length != 0) revert PinLayoutForbidden(target, selector);
+            return bridgePin;
+        }
+        _checkLayout(target, data, layout, pin.layoutHash, selector, address(0), false);
     }
 
     /**
@@ -1817,8 +1853,15 @@ contract DeSpellRouter {
         // The canonical encoding assertion runs first. Every word number below is only the
         // argument the reviewer meant while the head offsets are the canonical ones, so a
         // recipient that matches a forged layout is not a recipient this contract verified.
-        uint256 boundByLayout =
-            _checkBridgeLayout(last, destination.layout, pin.layoutHash, selector, destination.recipient);
+        uint256 boundByLayout = _checkLayout(
+            last.target,
+            last.data,
+            destination.layout,
+            pin.layoutHash,
+            selector,
+            destination.recipient,
+            true
+        );
 
         if (recipientWord == NO_ARGUMENT_WORD) {
             // A `bytes` recipient is bound by the assertion list rather than by a word number,
@@ -1848,12 +1891,12 @@ contract DeSpellRouter {
     }
 
     /**
-     * @dev Checks the bridge call's calldata against the assertion list its pin committed to.
+     * @dev Checks one call's calldata against the assertion list its pin committed to.
      *
      *      Solidity's calldata decoder accepts any in-range offset, canonical or not. So for
      *      an entry point whose first argument is a dynamic tuple, a caller can point the head
      *      word at a forged tail and leave the words this contract reads holding the announced
-     *      destination and recipient, while the bridge itself decodes entirely different ones.
+     *      destination and recipient, while the target itself decodes entirely different ones.
      *      Reading words by number is only sound once the offsets are pinned down, and that is
      *      what this list does: the reviewer writes down which words must hold which values
      *      (the canonical offsets first), the pin stores the hash of that list, and the route
@@ -1864,52 +1907,87 @@ contract DeSpellRouter {
      *      address comes from its code, so a new field in `Pin` would be a new address and a
      *      fresh `setRouterTrusted` on every chain.
      *
-     *      A selector whose whole head is static has no offset to forge, so its pin carries
-     *      `bytes32(0)` and a route that hands such a pin a list is refused rather than
+     *      A selector whose whole head is static and whose review bound no word at all carries
+     *      `bytes32(0)`, and a route that hands such a pin a list is refused rather than
      *      quietly ignored: a list nothing compares is a claim nobody checked.
+     *
+     *      **This is not only for bridges.** Until 2026-09-15 it was, and the sentence that
+     *      justified it was "the swap and deposit doors have nowhere to put a list". They do
+     *      now: `Call` carries one. The pin that made the difference is Permit2's
+     *      `approve(token, spender, amount, expiration)`, whose reviewed shape binds `spender`
+     *      to one chain's Universal Router. That binding was real off chain and absent on it,
+     *      so the allowlist said "Permit2's approve may be called" while the only thing that
+     *      made it safe, the spender constant, lived in TypeScript. A constants-only list is
+     *      exactly that sentence in a form the contract can hold.
+     *
+     *      `recipientFlagAllowed` is false everywhere but the bridge path. The flag says "this
+     *      word must hold the recipient this route announced", and outside `BridgeSpec` there
+     *      is no announced recipient, so a flagged entry is a claim this frame cannot evaluate.
      */
-    function _checkBridgeLayout(
-        Call calldata last,
+    function _checkLayout(
+        address target,
+        bytes calldata data,
         LayoutWord[] calldata layout,
         bytes32 expected,
         bytes4 selector,
-        address recipient
+        address recipient,
+        bool recipientFlagAllowed
     ) private pure returns (uint256 recipientWords) {
         if (expected == bytes32(0)) {
-            if (layout.length != 0) revert BridgeLayoutNotDeclared(last.target, selector);
+            if (layout.length != 0) revert BridgeLayoutNotDeclared(target, selector);
             return 0;
         }
-        uint256 length = layout.length;
-        if (length == 0 || length > MAX_LAYOUT_WORDS) revert BridgeLayoutLengthInvalid(length);
-        bytes32 actual = keccak256(abi.encode(layout));
-        if (actual != expected) revert BridgeLayoutHashMismatch(expected, actual);
-        uint256 announced = uint256(uint160(recipient)) << 96;
+        if (layout.length == 0 || layout.length > MAX_LAYOUT_WORDS) {
+            revert BridgeLayoutLengthInvalid(layout.length);
+        }
+        // Scoped so the hash is gone before the walk starts. Seven parameters plus the walk's
+        // own locals is more than the legacy code generator can reach, which is also why the
+        // loop lives in its own frame below.
+        {
+            bytes32 actual = keccak256(abi.encode(layout));
+            if (actual != expected) revert BridgeLayoutHashMismatch(expected, actual);
+        }
         bool lengthAsserted;
-        for (uint256 index = 0; index < length; ++index) {
+        (recipientWords, lengthAsserted) =
+            _walkLayout(data, layout, recipient, recipientFlagAllowed);
+        if (!lengthAsserted) revert BridgeLayoutLengthNotAsserted(target, selector);
+    }
+
+    /// @dev The per word comparison of an assertion whose hash already matched its pin. Split
+    ///      out of `_checkLayout` for stack room, and it decides nothing `_checkLayout` would
+    ///      not: the list is already fixed by the hash before this runs.
+    function _walkLayout(
+        bytes calldata data,
+        LayoutWord[] calldata layout,
+        address recipient,
+        bool recipientFlagAllowed
+    ) private pure returns (uint256 recipientWords, bool lengthAsserted) {
+        uint256 announced = uint256(uint160(recipient)) << 96;
+        for (uint256 index = 0; index < layout.length; ++index) {
             uint8 word = layout[index].word;
             uint256 value = layout[index].value;
             if (word == LAYOUT_LENGTH_WORD) {
                 if (lengthAsserted) revert DuplicateArgumentWord(word);
                 lengthAsserted = true;
-                if (last.data.length != value) {
-                    revert BridgeCallDataLengthMismatch(value, last.data.length);
+                if (data.length != value) {
+                    revert BridgeCallDataLengthMismatch(value, data.length);
                 }
                 continue;
             }
             if (word >= LAYOUT_RECIPIENT_FLAG) {
+                if (!recipientFlagAllowed) revert LayoutRecipientFlagForbidden(word);
                 if (value != 0) revert BridgeLayoutRecipientEntryInvalid(word);
                 word &= LAYOUT_RECIPIENT_FLAG - 1;
-                uint256 carried = _argumentWord(last.data, word);
+                uint256 carried = _argumentWord(data, word);
                 if (carried != announced) revert BridgeLayoutWordMismatch(word, announced, carried);
                 unchecked {
                     ++recipientWords;
                 }
                 continue;
             }
-            uint256 got = _argumentWord(last.data, word);
+            uint256 got = _argumentWord(data, word);
             if (got != value) revert BridgeLayoutWordMismatch(word, value, got);
         }
-        if (!lengthAsserted) revert BridgeLayoutLengthNotAsserted(last.target, selector);
     }
 
     /// @dev One 32 byte argument word of a call, counted from 0 after the 4 byte selector.

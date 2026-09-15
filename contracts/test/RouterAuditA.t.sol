@@ -129,7 +129,7 @@ contract RouterAuditGatesTest is RouterFixture {
         uint256 routed = amountIn - _ceilFee(amountIn, router.SWAP_FLOOR_PPB());
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](3);
-        calls[0] = DeSpellRouter.Call({
+        calls[0] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(tokenIn),
             value: 0,
             data: abi.encodeWithSelector(APPROVE_SELECTOR, address(messenger), routed)
@@ -190,7 +190,7 @@ contract RouterAuditGatesTest is RouterFixture {
 
         uint256 amountIn = 1_000e18;
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
-        calls[0] = DeSpellRouter.Call({
+        calls[0] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: proxy,
             value: 0,
             data: abi.encodeWithSelector(
@@ -300,7 +300,7 @@ contract RouterAuditGatesTest is RouterFixture {
 
         uint256 amountIn = 1_000e18;
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
-        calls[0] = DeSpellRouter.Call({
+        calls[0] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(router),
             value: 0,
             data: abi.encodeWithSelector(BURN_SELECTOR)
@@ -399,7 +399,7 @@ contract RouterAuditGatesTest is RouterFixture {
         uint256 userBefore = tokenIn.balanceOf(USER);
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
-        calls[0] = DeSpellRouter.Call({
+        calls[0] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(vault),
             value: 0,
             data: abi.encodeWithSelector(APPROVE_SELECTOR, address(dex), uint256(1))
@@ -673,7 +673,7 @@ contract RouterAuditEdgeCaseTest is RouterFixture {
     function test_gasGriefingByAPinnedTargetThatReturnsALargeBuffer() public {
         uint256 amountIn = 1_000e18;
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
-        calls[0] = DeSpellRouter.Call({
+        calls[0] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(bomb),
             value: 0,
             data: abi.encodeWithSelector(AuditReturnBomb.ping.selector)
@@ -714,7 +714,7 @@ contract RouterAuditEdgeCaseTest is RouterFixture {
     {
         uint256 amountIn = 1_000e18;
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
-        calls[0] = DeSpellRouter.Call({
+        calls[0] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(stubbornToken),
             value: 0,
             data: abi.encodeWithSelector(APPROVE_SELECTOR, address(dex), uint256(1e18))
@@ -887,19 +887,19 @@ contract RouterAuditInvariantTest is RouterFixture {
         vm.assume(routed != 0);
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](3);
-        calls[0] = DeSpellRouter.Call({
+        calls[0] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(tokenIn),
             value: 0,
             data: abi.encodeWithSelector(APPROVE_SELECTOR, address(dex), routed)
         });
         // A third token neither swept nor routed, so `_resetApprovals` is the only thing that
         // can put this one back.
-        calls[1] = DeSpellRouter.Call({
+        calls[1] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(stray),
             value: 0,
             data: abi.encodeWithSelector(APPROVE_SELECTOR, address(messenger), routed)
         });
-        calls[2] = DeSpellRouter.Call({
+        calls[2] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(dex),
             value: 0,
             data: abi.encodeWithSelector(MockRouterDex.swap.selector, address(tokenIn), routed, address(tokenOut))
@@ -917,12 +917,12 @@ contract RouterAuditInvariantTest is RouterFixture {
         uint256 amount = bound(uint256(amountSeed), 1e6, 1e24);
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](2);
-        calls[0] = DeSpellRouter.Call({
+        calls[0] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(tokenIn),
             value: 0,
             data: abi.encodeWithSelector(APPROVE_SELECTOR, address(vault), amount)
         });
-        calls[1] = DeSpellRouter.Call({
+        calls[1] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(vault),
             value: 0,
             data: abi.encodeWithSignature("deposit(uint256,address)", amount, address(router))
@@ -940,7 +940,7 @@ contract RouterAuditInvariantTest is RouterFixture {
         uint256 amount = bound(uint256(amountSeed), 1e12, 1e21);
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
-        calls[0] = DeSpellRouter.Call({
+        calls[0] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(dex),
             value: amount - _ceilFee(amount, floorPpb),
             data: abi.encodeWithSelector(MockRouterDex.buyWithNative.selector, address(tokenOut))
@@ -1034,7 +1034,7 @@ contract RouterAuditInvariantTest is RouterFixture {
 
     function _nativeBridgeCall(uint256 value) internal view returns (DeSpellRouter.Call[] memory calls) {
         calls = new DeSpellRouter.Call[](1);
-        calls[0] = DeSpellRouter.Call({
+        calls[0] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(nativeBridge),
             value: value,
             data: abi.encodeWithSelector(
@@ -1258,7 +1258,7 @@ contract RouterAuditReentrancyTest is RouterFixture {
         uint256 referrerAmount = (fee * uint256(share)) / PPB;
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
-        calls[0] = DeSpellRouter.Call({
+        calls[0] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(dex),
             value: amountIn - fee,
             data: abi.encodeWithSelector(MockRouterDex.buyWithNative.selector, address(tokenOut))
@@ -1364,12 +1364,12 @@ abstract contract CanonicalBase is RouterFixture {
         returns (DeSpellRouter.Call[] memory calls)
     {
         calls = new DeSpellRouter.Call[](2);
-        calls[0] = DeSpellRouter.Call({
+        calls[0] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(tokenIn),
             value: 0,
             data: abi.encodeWithSelector(APPROVE_SELECTOR, address(orderBridge), amount)
         });
-        calls[1] = DeSpellRouter.Call({
+        calls[1] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(orderBridge),
             value: DLN_NATIVE_FEE,
             data: abi.encodeCall(

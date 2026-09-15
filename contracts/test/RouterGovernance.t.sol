@@ -3,7 +3,7 @@ pragma solidity 0.8.28;
 
 import {DeSpellRouter} from "../DeSpellRouter.sol";
 import {MockERC20} from "./MockERC20.sol";
-import {MockPinTarget, MockRouterDex} from "./RouterMocks.sol";
+import {MockPermit2, MockPinTarget, MockRouterDex, MockTokenMessenger} from "./RouterMocks.sol";
 import {RouterFixture} from "./DeSpellRouter.t.sol";
 
 /**
@@ -481,7 +481,7 @@ contract RouterInputCapTest is RouterFixture {
         assertEq(router.inputCaps(address(0)), 1 ether, "native is keyed the way Pull keys it");
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](1);
-        calls[0] = DeSpellRouter.Call({
+        calls[0] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(dex),
             value: 1 ether - _ceilFee(1 ether, router.SWAP_FLOOR_PPB()),
             data: abi.encodeWithSelector(MockRouterDex.buyWithNative.selector, address(tokenOut))
@@ -701,6 +701,298 @@ contract RouterInputCapTest is RouterFixture {
         } catch {
             assertEq(tokenIn.balanceOf(USER), before, "a refused route moved nothing");
         }
+        vm.stopPrank();
+    }
+}
+
+/**
+ * @notice The canonical-encoding assertion on a pin that is not a bridge pin.
+ * @dev Founder decision 2026-09-15, item 5 option 2. Permit2's
+ *      `approve(token, spender, amount, expiration)` is pinned with `spender` bound by the
+ *      review to one chain's Universal Router. Until this change that binding lived only in
+ *      `lib/security/provider-contract-manifest.ts`: the deployed allowlist said "Permit2's
+ *      approve may be called" and nothing on chain said to whom. A route assembled anywhere
+ *      else could name any spender and pass.
+ *
+ *      What the contract holds now is the same sentence in the form it already had for
+ *      bridges: a constants-only assertion list plus the canonical calldata length. `Call`
+ *      carries the list, `_checkPin` evaluates it, and a forged spender is refused before the
+ *      call is made.
+ */
+contract RouterSwapPathLayoutTest is RouterFixture {
+    MockPermit2 internal permit2;
+    address internal constant UNIVERSAL_ROUTER = address(0x11117777);
+    address internal constant OTHER_ROUTER = address(0xBADBAD);
+
+    /// @dev `approve(address,address,uint160,uint48)` has four static head words, so the whole
+    ///      call is 4 + 4 * 32 bytes and word 1 is the spender.
+    uint8 internal constant PERMIT2_SPENDER_WORD = 1;
+    uint256 internal constant PERMIT2_CALLDATA_LENGTH = 4 + (4 * 32);
+
+    function setUp() public {
+        _deployFixture();
+        tokenIn.mint(USER, 1e30);
+        permit2 = new MockPermit2();
+
+        vm.prank(OWNER);
+        router.setPin(
+            address(permit2),
+            MockPermit2.approve.selector,
+            true,
+            false,
+            NO_WORD,
+            NO_WORD,
+            address(permit2).codehash,
+            _layoutHash(_permit2Layout()),
+            address(0)
+        );
+    }
+
+    /// @dev Exactly what `routerLayoutForShape` derives for the reviewed Permit2 shape: the one
+    ///      reviewed constant, then the canonical calldata length.
+    function _permit2Layout() internal pure returns (DeSpellRouter.LayoutWord[] memory layout) {
+        layout = new DeSpellRouter.LayoutWord[](2);
+        layout[0] = _layoutWord(PERMIT2_SPENDER_WORD, uint256(uint160(UNIVERSAL_ROUTER)));
+        layout[1] = _layoutWord(LAYOUT_LENGTH_WORD, PERMIT2_CALLDATA_LENGTH);
+    }
+
+    function _permit2Call(address spender, DeSpellRouter.LayoutWord[] memory layout)
+        internal
+        view
+        returns (DeSpellRouter.Call memory)
+    {
+        return DeSpellRouter.Call({
+            target: address(permit2),
+            value: 0,
+            data: abi.encodeCall(
+                MockPermit2.approve, (address(tokenIn), spender, uint160(1e18), uint48(1))
+            ),
+            layout: layout
+        });
+    }
+
+    /// @dev The route the Universal Router path really is: approve the token to Permit2, open
+    ///      the allowance inside Permit2 for the router, and then swap. The mock DEX stands in
+    ///      for the Universal Router, because what is under test is the middle call.
+    function _route(address spender, DeSpellRouter.LayoutWord[] memory layout)
+        internal
+        view
+        returns (DeSpellRouter.Call[] memory calls)
+    {
+        uint256 routed = 1_000e18 - _ceilFee(1_000e18, router.SWAP_FLOOR_PPB());
+        calls = new DeSpellRouter.Call[](3);
+        calls[0] = DeSpellRouter.Call({
+            target: address(tokenIn),
+            value: 0,
+            data: abi.encodeWithSelector(APPROVE_SELECTOR, address(dex), routed),
+            layout: new DeSpellRouter.LayoutWord[](0)
+        });
+        calls[1] = _permit2Call(spender, layout);
+        calls[2] = DeSpellRouter.Call({
+            target: address(dex),
+            value: 0,
+            data: abi.encodeWithSelector(
+                MockRouterDex.swap.selector, address(tokenIn), routed, address(tokenOut)
+            ),
+            layout: new DeSpellRouter.LayoutWord[](0)
+        });
+    }
+
+    function _swap(DeSpellRouter.Call[] memory calls) internal {
+        uint256 routed = 1_000e18 - _ceilFee(1_000e18, router.SWAP_FLOOR_PPB());
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), 1_000e18);
+        router.swap(
+            _pull(address(tokenIn), 1_000e18),
+            calls,
+            _fee(0, address(0), 0),
+            _out(address(tokenOut), routed)
+        );
+        vm.stopPrank();
+    }
+
+    function test_control_theReviewedSpenderPasses() public {
+        _swap(_route(UNIVERSAL_ROUTER, _permit2Layout()));
+        (uint160 amount,) = permit2.allowances(address(tokenIn), UNIVERSAL_ROUTER);
+        assertEq(amount, 1e18, "the reviewed spender got the allowance");
+        _assertRouterEmpty();
+    }
+
+    function test_gate_aForgedSpenderIsRefusedOnChain() public {
+        // Built before `vm.expectRevert`: `_route` reads `SWAP_FLOOR_PPB` off the router, and
+        // an external call between the cheat code and the call under test consumes it.
+        DeSpellRouter.Call[] memory calls = _route(OTHER_ROUTER, _permit2Layout());
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), 1_000e18);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgeLayoutWordMismatch.selector,
+                PERMIT2_SPENDER_WORD,
+                uint256(uint160(UNIVERSAL_ROUTER)),
+                uint256(uint160(OTHER_ROUTER))
+            )
+        );
+        router.swap(
+            _pull(address(tokenIn), 1_000e18),
+            calls,
+            _fee(0, address(0), 0),
+            _out(address(tokenOut), 0)
+        );
+        vm.stopPrank();
+        (uint160 amount,) = permit2.allowances(address(tokenIn), OTHER_ROUTER);
+        assertEq(amount, 0, "nothing was approved to the forged spender");
+    }
+
+    function test_gate_aListThatIsNotThePinsListIsRefused() public {
+        DeSpellRouter.LayoutWord[] memory forged = new DeSpellRouter.LayoutWord[](2);
+        forged[0] = _layoutWord(PERMIT2_SPENDER_WORD, uint256(uint160(OTHER_ROUTER)));
+        forged[1] = _layoutWord(LAYOUT_LENGTH_WORD, PERMIT2_CALLDATA_LENGTH);
+
+        DeSpellRouter.Call[] memory calls = _route(OTHER_ROUTER, forged);
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), 1_000e18);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgeLayoutHashMismatch.selector,
+                _layoutHash(_permit2Layout()),
+                _layoutHash(forged)
+            )
+        );
+        router.swap(
+            _pull(address(tokenIn), 1_000e18),
+            calls,
+            _fee(0, address(0), 0),
+            _out(address(tokenOut), 0)
+        );
+        vm.stopPrank();
+    }
+
+    function test_gate_theListIsNotOptional() public {
+        DeSpellRouter.Call[] memory calls =
+            _route(UNIVERSAL_ROUTER, new DeSpellRouter.LayoutWord[](0));
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), 1_000e18);
+        vm.expectRevert(
+            abi.encodeWithSelector(DeSpellRouter.BridgeLayoutLengthInvalid.selector, uint256(0))
+        );
+        router.swap(
+            _pull(address(tokenIn), 1_000e18),
+            calls,
+            _fee(0, address(0), 0),
+            _out(address(tokenOut), 0)
+        );
+        vm.stopPrank();
+    }
+
+    function test_gate_trailingBytesBehindTheReviewedEncodingAreRefused() public {
+        DeSpellRouter.Call[] memory calls = _route(UNIVERSAL_ROUTER, _permit2Layout());
+        calls[1].data = abi.encodePacked(calls[1].data, bytes32(uint256(1)));
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), 1_000e18);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgeCallDataLengthMismatch.selector,
+                PERMIT2_CALLDATA_LENGTH,
+                PERMIT2_CALLDATA_LENGTH + 32
+            )
+        );
+        router.swap(
+            _pull(address(tokenIn), 1_000e18),
+            calls,
+            _fee(0, address(0), 0),
+            _out(address(tokenOut), 0)
+        );
+        vm.stopPrank();
+    }
+
+    function test_gate_aPinWithNoAssertionStillRefusesAList() public {
+        DeSpellRouter.Call[] memory calls = _route(UNIVERSAL_ROUTER, _permit2Layout());
+        // The DEX swap pin carries no `layoutHash`, so a list on its call is a claim nothing
+        // would compare. The router refuses it rather than ignoring it.
+        calls[2].layout = _permit2Layout();
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), 1_000e18);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.BridgeLayoutNotDeclared.selector,
+                address(dex),
+                MockRouterDex.swap.selector
+            )
+        );
+        router.swap(
+            _pull(address(tokenIn), 1_000e18),
+            calls,
+            _fee(0, address(0), 0),
+            _out(address(tokenOut), 0)
+        );
+        vm.stopPrank();
+    }
+
+    function test_gate_aRecipientFlaggedEntryIsRefusedOffTheBridgePath() public {
+        DeSpellRouter.LayoutWord[] memory flagged = new DeSpellRouter.LayoutWord[](2);
+        flagged[0] = _layoutWord(LAYOUT_RECIPIENT_FLAG | PERMIT2_SPENDER_WORD, 0);
+        flagged[1] = _layoutWord(LAYOUT_LENGTH_WORD, PERMIT2_CALLDATA_LENGTH);
+
+        vm.prank(OWNER);
+        router.setPin(
+            address(permit2),
+            MockPermit2.approve.selector,
+            true,
+            false,
+            NO_WORD,
+            NO_WORD,
+            address(permit2).codehash,
+            _layoutHash(flagged),
+            address(0)
+        );
+
+        DeSpellRouter.Call[] memory calls = _route(UNIVERSAL_ROUTER, flagged);
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), 1_000e18);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.LayoutRecipientFlagForbidden.selector,
+                LAYOUT_RECIPIENT_FLAG | PERMIT2_SPENDER_WORD
+            )
+        );
+        router.swap(
+            _pull(address(tokenIn), 1_000e18),
+            calls,
+            _fee(0, address(0), 0),
+            _out(address(tokenOut), 0)
+        );
+        vm.stopPrank();
+    }
+
+    function test_gate_aBridgeCallCarriesNoListOfItsOwn() public {
+        // CCTP's pin is a bridge pin, so its assertion travels in `BridgeSpec`. A list on the
+        // call itself would be a second, unchecked copy.
+        DeSpellRouter.Call[] memory calls = _approveAndBurn(1e18);
+        calls[1].layout = _permit2Layout();
+
+        vm.startPrank(USER);
+        tokenIn.approve(address(router), 1_000e18);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeSpellRouter.PinLayoutForbidden.selector,
+                address(messenger),
+                MockTokenMessenger.depositForBurn.selector
+            )
+        );
+        router.bridge(
+            _pull(address(tokenIn), 1_000e18),
+            calls,
+            _fee(0, address(0), 0),
+            DeSpellRouter.BridgeSpec({
+                destinationDomainOrChainId: DESTINATION_DOMAIN,
+                bridgeTarget: address(messenger),
+                recipient: RECIPIENT,
+                nativeFeeBudget: 0,
+                layout: new DeSpellRouter.LayoutWord[](0)
+            })
+        );
         vm.stopPrank();
     }
 }

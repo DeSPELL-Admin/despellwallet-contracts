@@ -198,12 +198,12 @@ contract RouterPinMutationVectorsTest is CanonicalEncodingBase {
         returns (DeSpellRouter.Call[] memory calls)
     {
         calls = new DeSpellRouter.Call[](2);
-        calls[0] = DeSpellRouter.Call({
+        calls[0] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(tokenIn),
             value: 0,
             data: abi.encodeWithSelector(APPROVE_SELECTOR, address(orderBridge), amount)
         });
-        calls[1] = DeSpellRouter.Call({
+        calls[1] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(orderBridge),
             value: ORDER_FIXED_NATIVE_FEE,
             data: orderData
@@ -401,12 +401,12 @@ contract RouterPinMutationVectorsTest is CanonicalEncodingBase {
         returns (DeSpellRouter.Call[] memory calls)
     {
         calls = new DeSpellRouter.Call[](2);
-        calls[0] = DeSpellRouter.Call({
+        calls[0] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(tokenIn),
             value: 0,
             data: abi.encodeWithSelector(APPROVE_SELECTOR, address(messenger), amount)
         });
-        calls[1] = DeSpellRouter.Call({target: address(messenger), value: 0, data: burnData});
+        calls[1] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), target: address(messenger), value: 0, data: burnData});
     }
 
     function _runBurn(uint256 amount, bytes memory burnData) internal {

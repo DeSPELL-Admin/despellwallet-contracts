@@ -232,12 +232,12 @@ contract RouterDlnLayoutForgeryTest is CanonicalEncodingBase {
         returns (DeSpellRouter.Call[] memory calls)
     {
         calls = new DeSpellRouter.Call[](2);
-        calls[0] = DeSpellRouter.Call({
+        calls[0] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(tokenIn),
             value: 0,
             data: abi.encodeWithSelector(APPROVE_SELECTOR, address(orderBridge), amount)
         });
-        calls[1] = DeSpellRouter.Call({
+        calls[1] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(orderBridge),
             value: ORDER_FIXED_NATIVE_FEE,
             data: orderData
@@ -558,12 +558,12 @@ contract RouterStargateRefundTest is CanonicalEncodingBase {
     function _run(uint256 amountIn, uint256 budget, address refundAddress) internal {
         uint256 routed = _routed(amountIn);
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](2);
-        calls[0] = DeSpellRouter.Call({
+        calls[0] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(tokenIn),
             value: 0,
             data: abi.encodeWithSelector(APPROVE_SELECTOR, address(pool), routed)
         });
-        calls[1] = DeSpellRouter.Call({
+        calls[1] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(pool),
             value: budget,
             data: _sendTokenData(routed, refundAddress)
@@ -618,12 +618,12 @@ contract RouterStargateRefundTest is CanonicalEncodingBase {
         uint256 routed = _routed(amountIn);
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](2);
-        calls[0] = DeSpellRouter.Call({
+        calls[0] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(tokenIn),
             value: 0,
             data: abi.encodeWithSelector(APPROVE_SELECTOR, address(pool), routed)
         });
-        calls[1] = DeSpellRouter.Call({
+        calls[1] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(pool),
             value: budget,
             data: abi.encodeCall(
@@ -668,12 +668,12 @@ contract RouterStargateRefundTest is CanonicalEncodingBase {
         uint256 routed = _routed(amountIn);
 
         DeSpellRouter.Call[] memory calls = new DeSpellRouter.Call[](2);
-        calls[0] = DeSpellRouter.Call({
+        calls[0] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(tokenIn),
             value: 0,
             data: abi.encodeWithSelector(APPROVE_SELECTOR, address(pool), routed)
         });
-        calls[1] = DeSpellRouter.Call({
+        calls[1] = DeSpellRouter.Call({layout: new DeSpellRouter.LayoutWord[](0), 
             target: address(pool),
             value: budget,
             data: abi.encodeCall(
