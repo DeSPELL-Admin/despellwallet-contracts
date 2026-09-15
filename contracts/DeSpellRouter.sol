@@ -100,6 +100,19 @@ pragma solidity 0.8.28;
  *         call are byte for byte what they were.
  *     14. `Bridged` says what the fee budget was and what the route actually spent of it.
  *
+ *      The founder read the v1.2 code on 2026-09-15, before it was deployed anywhere, and asked
+ *      for four more things. They are in the same version string and the same salt, because
+ *      there is still no v1.2 address on any chain for the old initcode to be confused with.
+ *
+ *     15. **Adding a pin is no longer a single transaction.** The owner curates the allowlist,
+ *         and until now a new target could be pinned and used in the same block. A bootstrap
+ *         window (`bootstrapOpen`, closed once and forever by `finishBootstrap`) keeps the
+ *         first fill immediate, because a delay in front of an empty list only delays the first
+ *         route. After that window any change that adds a pin or loosens one goes through
+ *         `proposePin` and waits `PIN_ACTIVATION_DELAY` (24 hours) in the open, and anyone may
+ *         call `activatePin` once the clock runs out. Taking permission away, including the
+ *         guardian's `pause`, is immediate in every phase.
+ *
  *      ## The security claim, stated so it can be checked
  *
  *      1. **The router holds nothing between transactions.** Every entry point ends by
@@ -130,6 +143,11 @@ pragma solidity 0.8.28;
  *         this contract, owner-gated or not, that moves a balance the contract is not
  *         already in the middle of routing. `setPin` refuses the two selectors that would
  *         have turned that claim into a technicality, `transfer` and `transferFrom`.
+ *         **And once the bootstrap window is closed the owner cannot widen the allowlist in
+ *         one transaction at all:** adding a pin or loosening one is a proposal that waits 24
+ *         hours where anyone can read it, which is the difference between "the owner cannot
+ *         take your money" and "the owner cannot take your money without telling you a day
+ *         early".
  *      6. **Which pins the fee-free door accepts is an explicit owner decision.** `deposit`
  *         charges nothing, so it may only run pins whose `allowedForDeposit` bit is set.
  *         A DEX pinned for `swap` is not reachable through `deposit` unless the owner said
@@ -316,6 +334,18 @@ contract DeSpellRouter {
     ///      the entry's own value must be zero.
     uint8 public constant LAYOUT_RECIPIENT_FLAG = 0x80;
 
+    /// @notice How long a pin change that adds or loosens waits before anyone may activate it.
+    /// @dev A constant rather than an owner setting, because a delay the owner can shorten is a
+    ///      delay that is exactly as long as the owner wants it to be on the day it matters.
+    ///      24 hours is the number the founder set on 2026-09-15: long enough that an operator
+    ///      watching `PinProposed` has a working day to look at a new target before it can run,
+    ///      short enough that adding a reviewed DEX is still the same week's work.
+    ///
+    ///      Only additions and loosenings wait. Turning a pin off, closing the fee-free door,
+    ///      and the guardian's `pause` are all immediate, because a delay on a withdrawal of
+    ///      permission is a delay on the only move that makes a bad pin stop running.
+    uint256 public constant PIN_ACTIVATION_DELAY = 24 hours;
+
     /// @notice Version string that goes into the CREATE2 salt. Part of the deployed code so
     ///         an address can be asked what it is. `scripts/build-router.mjs` reads this
     ///         literal out of the source, so the salt cannot drift from the deployed code.
@@ -455,6 +485,25 @@ contract DeSpellRouter {
         address spender;
     }
 
+    /// @notice One pin change waiting out `PIN_ACTIVATION_DELAY`.
+    /// @dev `readyAt == 0` means there is nothing waiting for this key, which is why the whole
+    ///      struct can be deleted rather than flagged. The pin fields are the pin that will be
+    ///      written when the wait is over, already checked by the same rules `setPin` applies,
+    ///      so activation adds no judgement of its own and can therefore be called by anyone.
+    ///
+    ///      The first five fields pack into one slot (8 + 1 + 1 + 1 + 1 + 20 = 32 bytes), so a
+    ///      proposal costs three slots and a cancellation refunds all three.
+    struct PendingPin {
+        uint64 readyAt;
+        bool allowed;
+        bool allowedForDeposit;
+        uint8 recipientWord;
+        uint8 domainWord;
+        address spender;
+        bytes32 codeHash;
+        bytes32 layoutHash;
+    }
+
     // -- State ---------------------------------------------------------------
 
     /// @notice Sets pins, the fee recipient, the referrer registry and the guardian, and may
@@ -481,6 +530,17 @@ contract DeSpellRouter {
     /// @notice Referrers allowed to take a share of the fee. An address that is not in here
     ///         gets nothing and the whole fee goes to `feeRecipient` (`FD3`).
     mapping(address referrer => bool registered) public referrers;
+
+    /// @notice True from deployment until `finishBootstrap`. While it is true the owner fills
+    ///         the allowlist and the input caps with immediate writes, because an empty
+    ///         allowlist routes nothing and a delay on the first fill would only delay the
+    ///         first route. It can be turned off once and never back on.
+    bool public bootstrapOpen;
+
+    /// @notice `pinKey(address, selector)` to the change waiting on the clock, or an entry
+    ///         whose `readyAt` is 0 when nothing is waiting. One pin has at most one pending
+    ///         change; proposing again replaces it and restarts the wait.
+    mapping(bytes32 key => PendingPin proposal) public pendingPins;
 
     // -- Events --------------------------------------------------------------
 
@@ -552,6 +612,36 @@ contract DeSpellRouter {
         bytes32 layoutHash,
         address spender
     );
+    /// @notice A pin change that adds or loosens has started its wait. Every field of the pin
+    ///         that will be written is in here, so an operator watching this log can review the
+    ///         target before `readyAt` rather than after it ran.
+    event PinProposed(
+        bytes32 indexed key,
+        address indexed target,
+        bytes4 indexed selector,
+        bool allowed,
+        bool allowedForDeposit,
+        uint8 recipientWord,
+        uint8 domainWord,
+        bytes32 codeHash,
+        bytes32 layoutHash,
+        address spender,
+        uint256 readyAt
+    );
+
+    /// @notice A proposal reached its `readyAt` and was written. `PinSet` is emitted with it, so
+    ///         every pin write in this contract's history is still one `PinSet`.
+    event PinActivated(
+        bytes32 indexed key, address indexed target, bytes4 indexed selector, address activatedBy
+    );
+
+    /// @notice The owner dropped a proposal before it was activated.
+    event PinProposalCancelled(bytes32 indexed key, address indexed target, bytes4 indexed selector);
+
+    /// @notice The bootstrap window closed. There is no event for reopening it because there is
+    ///         no function that reopens it.
+    event BootstrapFinished(address indexed by, uint256 at);
+
     event FeeRecipientSet(address indexed feeRecipient);
     event ReferrerSet(address indexed referrer, bool registered);
     event GuardianSet(address indexed guardian);
@@ -597,6 +687,15 @@ contract DeSpellRouter {
     error CodeHashMismatch(address target, bytes32 expected, bytes32 actual);
     error PinRoleMismatch(address target, bytes4 selector, address spender);
     error SelfPinForbidden();
+    /// @notice `finishBootstrap` was called a second time. The window closes once.
+    error BootstrapAlreadyFinished();
+    /// @notice The bootstrap window is closed and this `setPin` would add a pin or loosen one,
+    ///         so it has to go through `proposePin` and wait out `PIN_ACTIVATION_DELAY`.
+    error PinChangeNeedsProposal(address target, bytes4 selector);
+    /// @notice Nothing is waiting for this pin.
+    error NoPendingPin(address target, bytes4 selector);
+    /// @notice The proposal exists but its clock has not run out.
+    error PinActivationTooEarly(address target, bytes4 selector, uint256 readyAt);
     error CallFailed(uint256 index, bytes reason);
     error InsufficientOutput(uint256 amountOut, uint256 minAmount);
     error BalanceUnavailable(address token);
@@ -646,6 +745,7 @@ contract DeSpellRouter {
         owner = initialOwner;
         feeRecipient = initialFeeRecipient;
         guardian = initialGuardian;
+        bootstrapOpen = true;
         emit OwnershipTransferred(address(0), initialOwner);
         emit FeeRecipientSet(initialFeeRecipient);
         emit GuardianSet(initialGuardian);
@@ -906,6 +1006,11 @@ contract DeSpellRouter {
      *      An argument word index must be a real word (at most `MAX_ARGUMENT_WORD`) or
      *      `NO_ARGUMENT_WORD`, and the recipient and the destination cannot be the same
      *      word.
+     *
+     *      **After `finishBootstrap` this door only tightens.** A change that adds a pin or
+     *      loosens one goes through `proposePin` and waits out `PIN_ACTIVATION_DELAY` in the
+     *      open; a change that takes permission away still happens in this one transaction.
+     *      See `_pinChangeLoosens` for the field by field line between the two.
      * @param target            Call target for a normal pin, or the approved spender for an
      *                          `approve` pin.
      * @param selector          The 4 byte selector this pin authorises.
@@ -937,6 +1042,141 @@ contract DeSpellRouter {
         bytes32 layoutHash,
         address spender
     ) external onlyOwner {
+        Pin memory pin = _validatePin(
+            target, selector, allowed, allowedForDeposit, recipientWord, domainWord, codeHash, layoutHash, spender
+        );
+        bytes32 key = pinKey(target, selector);
+        // The bootstrap window is what makes this door usable at all on the day of deployment:
+        // an empty allowlist routes nothing, so a delay on the first fill would only delay the
+        // first route. Once the window is closed, this door still runs every change that takes
+        // permission away and refuses every change that hands it out.
+        if (!bootstrapOpen && _pinChangeLoosens(key, pin)) {
+            revert PinChangeNeedsProposal(target, selector);
+        }
+        _writePin(key, target, selector, pin);
+    }
+
+    /**
+     * @notice Start the clock on a pin change that adds or loosens.
+     * @dev Same arguments and same checks as `setPin`; the only difference is that the write
+     *      happens later and can be made by anyone. Proposing again for the same pin replaces
+     *      the waiting change and restarts the wait, so there is never more than one pending
+     *      change per pin and the newest proposal is the one an operator has to read.
+     *
+     *      Available during the bootstrap window as well. There is no reason to forbid it and
+     *      one reason to allow it: the owner can rehearse the post-bootstrap flow before the
+     *      window closes, which is the only time that rehearsal costs nothing.
+     */
+    function proposePin(
+        address target,
+        bytes4 selector,
+        bool allowed,
+        bool allowedForDeposit,
+        uint8 recipientWord,
+        uint8 domainWord,
+        bytes32 codeHash,
+        bytes32 layoutHash,
+        address spender
+    ) external onlyOwner {
+        Pin memory pin = _validatePin(
+            target, selector, allowed, allowedForDeposit, recipientWord, domainWord, codeHash, layoutHash, spender
+        );
+        uint256 readyAt = block.timestamp + PIN_ACTIVATION_DELAY;
+        bytes32 key = pinKey(target, selector);
+        pendingPins[key] = PendingPin({
+            readyAt: uint64(readyAt),
+            allowed: pin.allowed,
+            allowedForDeposit: pin.allowedForDeposit,
+            recipientWord: pin.recipientWord,
+            domainWord: pin.domainWord,
+            spender: pin.spender,
+            codeHash: pin.codeHash,
+            layoutHash: pin.layoutHash
+        });
+        emit PinProposed(
+            key,
+            target,
+            selector,
+            pin.allowed,
+            pin.allowedForDeposit,
+            pin.recipientWord,
+            pin.domainWord,
+            pin.codeHash,
+            pin.layoutHash,
+            pin.spender,
+            readyAt
+        );
+    }
+
+    /**
+     * @notice Write a proposal that has waited out `PIN_ACTIVATION_DELAY`.
+     * @dev Callable by anyone on purpose. The proposal was checked by the same rules `setPin`
+     *      applies and stored whole, so this function makes no decision of its own; what it
+     *      does is stop a delay from also being a second veto, where the owner could propose a
+     *      change and then quietly never write it while the list says the change is coming.
+     */
+    function activatePin(address target, bytes4 selector) external {
+        bytes32 key = pinKey(target, selector);
+        PendingPin memory proposal = pendingPins[key];
+        if (proposal.readyAt == 0) revert NoPendingPin(target, selector);
+        if (block.timestamp < proposal.readyAt) {
+            revert PinActivationTooEarly(target, selector, proposal.readyAt);
+        }
+        delete pendingPins[key];
+        _writePin(
+            key,
+            target,
+            selector,
+            Pin({
+                allowed: proposal.allowed,
+                allowedForDeposit: proposal.allowedForDeposit,
+                recipientWord: proposal.recipientWord,
+                domainWord: proposal.domainWord,
+                codeHash: proposal.codeHash,
+                layoutHash: proposal.layoutHash,
+                spender: proposal.spender
+            })
+        );
+        emit PinActivated(key, target, selector, msg.sender);
+    }
+
+    /// @notice Drop a proposal before it is activated. Owner only: cancelling is a withdrawal
+    ///         of a change that has not happened yet, so it is the one half of this machine
+    ///         that stays with the role that started it.
+    function cancelPendingPin(address target, bytes4 selector) external onlyOwner {
+        bytes32 key = pinKey(target, selector);
+        if (pendingPins[key].readyAt == 0) revert NoPendingPin(target, selector);
+        delete pendingPins[key];
+        emit PinProposalCancelled(key, target, selector);
+    }
+
+    /**
+     * @notice Close the bootstrap window. Irreversible.
+     * @dev After this, `setPin` only tightens and every addition or loosening waits 24 hours in
+     *      the open. There is no function that opens the window again, and that is the whole
+     *      value of the window: a router whose owner can reopen immediate pin adds has a 24
+     *      hour delay exactly until the day someone wants it gone.
+     */
+    function finishBootstrap() external onlyOwner {
+        if (!bootstrapOpen) revert BootstrapAlreadyFinished();
+        bootstrapOpen = false;
+        emit BootstrapFinished(msg.sender, block.timestamp);
+    }
+
+    /// @dev Every rule `setPin` and `proposePin` share, in one place, returning the pin those
+    ///      two would write. Keeping the rules here is what lets activation be trustless: a
+    ///      proposal cannot carry a shape the immediate door would have refused.
+    function _validatePin(
+        address target,
+        bytes4 selector,
+        bool allowed,
+        bool allowedForDeposit,
+        uint8 recipientWord,
+        uint8 domainWord,
+        bytes32 codeHash,
+        bytes32 layoutHash,
+        address spender
+    ) private view returns (Pin memory) {
         if (target == address(0)) revert ZeroAddress();
         if (target == address(this)) revert SelfPinForbidden();
         if (selector == SELECTOR_TRANSFER || selector == SELECTOR_TRANSFER_FROM) {
@@ -972,32 +1212,68 @@ contract DeSpellRouter {
             revert PinLayoutWithoutArgumentWord(target, selector);
         }
 
-        bytes32 key = pinKey(target, selector);
-        if (allowed) {
-            pins[key] = Pin({
-                allowed: true,
-                allowedForDeposit: allowedForDeposit,
-                recipientWord: recipientWord,
-                domainWord: domainWord,
-                codeHash: codeHash,
-                layoutHash: layoutHash,
-                spender: spender
-            });
-        } else {
-            delete pins[key];
-        }
+        return Pin({
+            allowed: allowed,
+            allowedForDeposit: allowedForDeposit,
+            recipientWord: recipientWord,
+            domainWord: domainWord,
+            codeHash: codeHash,
+            layoutHash: layoutHash,
+            spender: spender
+        });
+    }
+
+    /// @dev Writes one pin and says so. `allowed == false` deletes the entry, and the log still
+    ///      carries the fields the caller passed, which is what it has always done.
+    function _writePin(bytes32 key, address target, bytes4 selector, Pin memory pin) private {
+        if (pin.allowed) pins[key] = pin;
+        else delete pins[key];
         emit PinSet(
             key,
             target,
             selector,
-            allowed,
-            allowedForDeposit,
-            recipientWord,
-            domainWord,
-            codeHash,
-            layoutHash,
-            spender
+            pin.allowed,
+            pin.allowedForDeposit,
+            pin.recipientWord,
+            pin.domainWord,
+            pin.codeHash,
+            pin.layoutHash,
+            pin.spender
         );
+    }
+
+    /**
+     * @dev Whether writing `next` over the pin at `key` hands out permission the pin does not
+     *      already have. That is the line between the immediate door and the 24 hour one.
+     *
+     *      Loosening, one field at a time. Turning a pin on that was off is the plain case.
+     *      Opening the fee-free `deposit` door is the second. Setting `codeHash` to zero turns
+     *      off the check that the code is the code that was reviewed, and moving it to a
+     *      different non-zero hash authorises code no review has seen, so both wait; filling a
+     *      zero in with a real hash is the opposite move and goes straight through. The three
+     *      words that tell `bridge` how to read a call (`recipientWord`, `domainWord`,
+     *      `layoutHash`) wait on any change at all, because a different word number is a
+     *      different sentence about the same calldata rather than a smaller one. `spender` is
+     *      pinned to `target` or to zero by the role rules above, so a change to it is a change
+     *      of role and waits with the rest.
+     *
+     *      Everything else is immediate: removal, closing the deposit door, and adding a code
+     *      hash where there was none. A delay on taking permission away would be a delay on the
+     *      only move that stops a bad pin.
+     */
+    function _pinChangeLoosens(bytes32 key, Pin memory next) private view returns (bool) {
+        if (!next.allowed) return false;
+        Pin storage current = pins[key];
+        if (!current.allowed) return true;
+        if (next.allowedForDeposit && !current.allowedForDeposit) return true;
+        if (next.codeHash != current.codeHash) {
+            if (next.codeHash == bytes32(0) || current.codeHash != bytes32(0)) return true;
+        }
+        if (next.recipientWord != current.recipientWord) return true;
+        if (next.domainWord != current.domainWord) return true;
+        if (next.layoutHash != current.layoutHash) return true;
+        if (next.spender != current.spender) return true;
+        return false;
     }
 
     /// @notice Move where the DeSpell share of the fee goes. Does not touch any balance.
