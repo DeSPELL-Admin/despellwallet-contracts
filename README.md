@@ -52,7 +52,7 @@ Sources: `docs/reference/ENGINEERING.md` (the contract is on Arbitrum and Base a
 
 Sources: `DES-490`; `tests/fixtures/des-525-giwa-contracts.json` (contract name `DeSpellQuestBoard`, chain 91342, verification `full_exact`, compiler v0.8.28).
 
-Note: the same address on Base Sepolia (84532) holds a separate testnet deploy of `DeSpellQuestBadge` (2026-11-12, Sourcify exact match, per `docs/reference/ENGINEERING.md`). These are two different contracts that happen to share an address because they were deployed from the same test account at the same nonce. They are not CREATE2 deployments.
+Note: the same address on Base Sepolia (84532) holds a separate testnet deploy of `DeSpellQuestBadge` (2026-11-12, Sourcify exact match, per `docs/reference/ENGINEERING.md`). These are two different contracts at the same address on different chains, not a CREATE2 deployment.
 
 ### Omitted (no committed on-chain address)
 
