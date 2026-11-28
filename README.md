@@ -42,11 +42,22 @@ Not yet deployed on Ethereum (1), Optimism (10), Polygon (137), or BNB (56), per
 
 Sources: `docs/reference/ENGINEERING.md` (the contract is on Arbitrum and Base at this address); `docs/reports/pins-handoff.md` (A2, A5, A6).
 
+### DeSpellQuestBoard
+
+`0x321dB6a8b9eB320c761a8f801FE4757e60f2484A`
+
+| Chain | Chain ID | Status |
+| --- | --- | --- |
+| GIWA Sepolia | 91342 | Deployed, source fully verified ([explorer](https://sepolia-explorer.giwa.io/address/0x321dB6a8b9eB320c761a8f801FE4757e60f2484A?tab=contract)) |
+
+Sources: `DES-490`; `tests/fixtures/des-525-giwa-contracts.json` (contract name `DeSpellQuestBoard`, chain 91342, verification `full_exact`, compiler v0.8.28).
+
+Note: the same address on Base Sepolia (84532) holds a separate testnet deploy of `DeSpellQuestBadge` (2026-11-12, Sourcify exact match, per `docs/reference/ENGINEERING.md`). These are two different contracts that happen to share an address because they were deployed from the same test account at the same nonce. They are not CREATE2 deployments.
+
 ### Omitted (no committed on-chain address)
 
 - **DeSpellRouter v1.3** (`DeSpellRouterV13`) — implemented and tested, but not deployed and not audited (`docs/reports/pins-handoff.md` V13; `docs/reference/ENGINEERING.md`).
-- **DeSpellQuestBoard** — target chain is GIWA Sepolia (91342). The live address is supplied at runtime via `QUEST_BOARD_CONTRACT` and is not committed in the wallet repository. Deployment remains a human task (`DES-490`).
-- **DeSpellQuestBadge** — target chain is Base (8453). The live address is supplied at runtime via `QUEST_BADGE_CONTRACT` and is not committed. Base deployment remains a human task (`DES-352`).
+- **DeSpellQuestBadge** (Base mainnet) — target chain is Base (8453). The mainnet address is supplied at runtime via `QUEST_BADGE_CONTRACT` and is not committed. Base deployment remains a human task (`DES-352`).
 - **DeSpellTestVault4626** — intended for Base Sepolia (84532). The founder deploy-and-catalog step (`DEFI-04` / manual E2E item 172) has no address in the catalog or docs.
 
 ## Build and test
