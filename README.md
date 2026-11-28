@@ -13,7 +13,7 @@ Solidity contracts used by [DeSpell Wallet](https://github.com/DeSPELL-Admin/des
 
 ## Deployed addresses
 
-Only addresses that appear as confirmed deployments in the DeSpell Wallet source and docs are listed. CREATE2 deployments use the same address on every chain where they exist.
+Only addresses that appear as confirmed deployments in the DeSpell Wallet source and docs are listed. Paths given as sources (`lib/…`, `docs/…`, `tests/…`) refer to the DeSpell Wallet repository, not this one. CREATE2 deployments use the same address on every chain where they exist.
 
 ### DeSpellFeeHook v3
 
