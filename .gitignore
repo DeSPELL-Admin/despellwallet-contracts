@@ -1,0 +1,14 @@
+# Foundry build output (foundry.toml uses .forge-out / .forge-cache)
+.forge-out/
+.forge-cache/
+out/
+cache/
+broadcast/
+
+# Secrets — never commit
+.env
+.env*
+
+# Foundry's default libs path. forge-std is vendored at
+# contracts/vendor/forge-std and must stay in the tree.
+lib/
